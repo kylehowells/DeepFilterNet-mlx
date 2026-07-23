@@ -1,66 +1,95 @@
 # DeepFilterNet-mlx
 
-Standalone Swift/MLX implementation of DeepFilterNet with a performance-first runtime for Apple Silicon.
+Standalone Swift/MLX implementation of [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) real-time speech enhancement for Apple Silicon.
 
-This repo was split out from `mlx-audio-swift` so DeepFilterNet can evolve independently with fused kernels, custom Metal paths, and streaming-latency optimizations.
+Supports offline batch processing and stateful per-hop streaming, with custom Metal kernels and Accelerate-optimized GRU for maximum throughput.
+
+## Performance
+
+Benchmarked on Apple Silicon with a 52-second audio file (48kHz, mono):
+
+### Offline
+
+| Configuration | Time | Real-Time Factor | Notes |
+|--------------|------|-----------------|-------|
+| **Hybrid (recommended)** | **0.47s** | **112x** | Compiled graphs + Accelerate GRU |
+| MLX GPU (throughput) | 0.55s | 95x | Metal fused kernels + Accelerate GRU |
+| MLX GPU (pre-optimization) | 1.55s | 33.5x | Baseline before Accelerate GRU |
+| CoreML + ANE | 29.4s | 1.8x | Batch-only, FP16 |
+
+### Streaming
+
+| Configuration | Per-Hop Latency | Real-Time Factor |
+|--------------|----------------|-----------------|
+| MLX GPU / Hybrid | ~2.0ms | 4.9x |
+| CPU + Accelerate | ~8.0ms | 1.2x |
+
+### Output Quality
+
+| Comparison | Correlation |
+|-----------|-------------|
+| MLX vs PyTorch reference | 0.9999984 |
+| Hybrid vs MLX | 1.0000000 (bit-identical) |
+| vs mlx-audio-swift | 1.0000000 (bit-identical) |
+
+The **Hybrid** configuration is the fastest for offline processing. It uses `compile()` for conv blocks and the Accelerate-optimized GRU (batch GPU input projection + CPU `vDSP_mmul` hidden projection), eliminating ~15,000 sequential GPU dispatches across 3 GRU layers. For streaming, MLX GPU and Hybrid perform identically at ~2ms/hop.
+
+See [docs/performance-optimizations.md](docs/performance-optimizations.md) for a detailed breakdown of all optimizations, and [docs/benchmark-report.md](docs/benchmark-report.md) for the full 4-engine benchmark comparison.
 
 ## What is implemented
 
 - Full Swift MLX DeepFilterNet runtime (`DeepFilterNet`, `DeepFilterNet2`, `DeepFilterNet3` checkpoints)
-- Offline enhancement (`enhance(_:)`)
-- Stateful streaming enhancement (`DeepFilterNetStreamer`)
+- Offline enhancement (`enhance(_:)`) with Accelerate-optimized GRU
+- Stateful streaming enhancement (`DeepFilterNetStreamer`) with ~2ms/hop latency
 - Local/Hugging Face model loading (`config.json` + `.safetensors`)
 - Standalone DSP layer (STFT/ISTFT) without `mlx-audio-swift` dependency
-- Optional fused Metal kernels via `MLXFast`:
-  - ERB mask multiply fusion
-  - Streaming deep-filter frame fusion
+- 8 custom fused Metal kernels via `MLXFast`:
+  - GRU gate fusion (sigmoid + tanh + update in one dispatch)
+  - ERB mask multiply and ERB inverse mask apply
+  - Streaming and offline deep-filter complex multiply-accumulate
+- Accelerate-optimized GRU for offline (batch GPU matmul + CPU `vDSP_mmul`)
+- Compiled graph caching for analysis, synthesis, and decoder subgraphs
+- Pre-computed weight caches (conv OHWI, batch norm affine, GRU transpose)
+- NHWC memory layout for streaming encoder (eliminates intermediate transposes)
+- Tensor ring buffers for zero-allocation frame history
 
 ## Repo layout
 
-- `Sources/DeepFilterNetMLX`: library code
-- `Sources/deepfilternet-mlx-cli`: CLI tool
-- `Scripts/convert_deepfilternet.py`: PyTorch-to-MLX weight conversion
-- `Tests/DeepFilterNetMLXTests`: basic smoke tests
-- `docs/performance-roadmap.md`: plan to beat Rust latency/throughput
+| Path | Description |
+|------|-------------|
+| `Sources/DeepFilterNetMLX` | Core library (model, streaming, DSP, kernels) |
+| `Sources/deepfilternet-mlx-cli` | CLI tool for file enhancement |
+| `Sources/DeepFilterNetBenchmark` | Benchmark framework with 4 engine implementations |
+| `Sources/deepfilternet-benchmark-cli` | Benchmark CLI tool |
+| `Scripts/` | Python utilities (weight conversion, CoreML conversion, benchmark graphs) |
+| `Tests/DeepFilterNetMLXTests` | Smoke tests |
+| `docs/` | Performance reports and optimization documentation |
 
 ## Build
 
 ```bash
-swift build
-```
-
-## Test
-
-```bash
-swift test
+swift build -c release
 ```
 
 ## CLI usage
 
 ```bash
-swift run deepfilternet-mlx /path/to/noisy.wav \
-  --model /path/to/DeepFilterNet3 \
+# Offline enhancement (recommended for files)
+swift run -c release deepfilternet-mlx /path/to/noisy.wav \
   --output /path/to/enhanced.wav
-```
 
-Streaming mode (10 ms chunks):
-
-```bash
-swift run deepfilternet-mlx /path/to/noisy.wav \
-  --model /path/to/DeepFilterNet3 \
+# Streaming mode (10ms hops)
+swift run -c release deepfilternet-mlx /path/to/noisy.wav \
   --stream \
-  --chunk-ms 10 \
-  --output /path/to/enhanced_stream.wav
-```
+  --output /path/to/enhanced.wav
 
-Performance preset:
+# Download model from HuggingFace automatically
+swift run -c release deepfilternet-mlx /path/to/noisy.wav \
+  --model iky1e/DeepFilterNet3-MLX
 
-```bash
-# throughput (default): enables fused kernels
---performance throughput
-
-# safe: disables fused kernels
---performance safe
+# Performance presets
+--performance throughput   # (default) all optimizations enabled
+--performance safe         # disable fused kernels for debugging
 ```
 
 ## Library usage
@@ -69,10 +98,23 @@ Performance preset:
 import DeepFilterNetMLX
 import MLX
 
-let model = try await DeepFilterNetModel.fromPretrained("/path/to/DeepFilterNet3")
-model.configurePerformance(.throughput)
+// Load model (downloads from HuggingFace if needed)
+let model = try await DeepFilterNetModel.fromPretrained("iky1e/DeepFilterNet3-MLX")
 
+// Offline enhancement (fastest for file processing)
+model.configurePerformance(.throughput)
 let enhanced = try model.enhance(inputAudio)
+
+// Streaming enhancement (for real-time processing)
+let streamer = model.createStreamer(config: DeepFilterNetStreamingConfig(
+    compensateDelay: true,
+    materializeEveryHops: 512
+))
+for chunk in audioChunks {
+    let output = try streamer.processChunk(chunk)
+    // output is enhanced audio, one hop at a time
+}
+let tail = try streamer.flush()
 ```
 
 Or file-based helper:
@@ -81,12 +123,37 @@ Or file-based helper:
 try model.enhanceFile(
     inputURL: inputURL,
     outputURL: outputURL,
-    useStreaming: true,
-    chunkMilliseconds: 10.0
+    useStreaming: false  // use offline for best speed
 )
 ```
 
+## Benchmarking
+
+The benchmark tool compares 4 engine implementations:
+
+| Engine | Description |
+|--------|-------------|
+| **MLX GPU** | Production engine with Metal kernels + Accelerate GRU |
+| **CPU + Accelerate** | Full neural net reimplemented in Accelerate/vDSP/BLAS |
+| **Hybrid** | MLX with `compile()` for conv blocks, Accelerate GRU |
+| **CoreML + ANE** | CoreML model on Neural Engine (batch-only) |
+
+```bash
+# Build benchmark tool
+swift build -c release --product deepfilternet-benchmark
+
+# Run all engines
+.build/arm64-apple-macosx/release/deepfilternet-benchmark /path/to/test.wav \
+  --engines all --runs 3 --save-output
+
+# Run specific engines
+.build/arm64-apple-macosx/release/deepfilternet-benchmark /path/to/test.wav \
+  --engines mlx,hybrid --runs 3
+```
+
 ## Model conversion
+
+Pre-converted models are available on HuggingFace (`iky1e/DeepFilterNet3-MLX`). To convert from PyTorch:
 
 ```bash
 python Scripts/convert_deepfilternet.py \
@@ -97,6 +164,6 @@ python Scripts/convert_deepfilternet.py \
 
 ## Notes
 
-- The package targets `macOS 14+` and `iOS 17+`.
-- For best runtime performance, warm the model once before measuring.
-- The current fused kernels are focused on streaming hotspots and intended as a base for deeper kernel fusion work.
+- Targets `macOS 14+` and `iOS 17+`
+- Always build with `-c release` for Metal library support and performance
+- The Accelerate GRU optimization is only used for offline processing; streaming keeps Metal fused GRU gates (CPU transfer overhead per hop exceeds the dispatch savings)

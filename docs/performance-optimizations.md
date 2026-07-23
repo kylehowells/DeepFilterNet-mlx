@@ -2,7 +2,7 @@
 
 ## Summary
 
-This document describes the performance optimizations implemented in DeepFilterNet-mlx that bring offline processing of a 52-second audio file down to **0.47s** (112x real-time) and streaming to **~2ms/hop** (4.9x real-time) on Apple Silicon.
+This document describes the performance optimizations implemented in DeepFilterNet-mlx that bring offline processing of a 52-second audio file down to **0.47s** (112x real-time, Hybrid configuration) and streaming to **~2ms/hop** (4.9x real-time) on Apple Silicon.
 
 ## Baseline
 
@@ -232,9 +232,11 @@ Two presets are available:
 
 | Metric | Before Optimizations | After Optimizations | Speedup |
 |--------|---------------------|--------------------|---------|
-| Offline (52s audio) | 1.55s (33.5x RT) | 0.47s (112x RT) | **3.3x** |
+| Offline (52s audio) | 1.55s (33.5x RT) | 0.47s / 0.55s (112x / 95x RT) | **3.3x / 2.8x** |
 | Streaming (ms/hop) | ~3.1ms | ~1.98ms | **1.6x** |
 | Streaming RT factor | ~3.2x | 4.9x | **1.5x** |
+
+Offline: Hybrid achieves 0.47s (112x RT), MLX GPU throughput achieves 0.55s (95x RT). Both use the Accelerate GRU; the Hybrid configuration gains an additional edge from compiled conv graphs.
 
 ### Optimization Contribution Breakdown (Offline)
 

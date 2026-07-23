@@ -58,10 +58,11 @@ This report compares four streaming engine implementations for DeepFilterNet rea
 
 | Engine | Time (s) | RT Factor | Notes |
 |--------|----------|-----------|-------|
-| MLX GPU (Accelerate GRU) | **0.466** | **112x** | Batch GPU input proj + CPU vDSP hidden proj |
+| **Hybrid (Accelerate GRU)** | **0.467** | **112x** | Compiled graphs + batch GPU input proj + CPU vDSP hidden proj |
+| MLX GPU (Accelerate GRU) | 0.550 | 95x | Metal fused kernels + Accelerate GRU |
 | MLX GPU (GPU-only GRU) | 1.555 | 33.5x | Pre-optimization baseline |
-| Hybrid | 1.548 | 33.7x | Same as MLX GPU pre-optimization |
-| CoreML + ANE | 27.756 | 1.9x | Batch-only, FP16 model |
+| Hybrid (GPU-only GRU) | 1.548 | 33.7x | Pre-optimization baseline |
+| CoreML + ANE | 29.4 | 1.8x | Batch-only, FP16 model |
 
 ### Head-to-Head: DeepFilterNet-mlx vs mlx-audio-swift
 
@@ -95,9 +96,14 @@ The biggest offline optimization was porting the Accelerate-optimized GRU from m
 
 ### Engine Comparison
 
-**MLX GPU — 3.1ms/hop streaming, 112x RT offline**
+**Hybrid — 2.0ms/hop streaming, 112x RT offline (fastest)**
+- Streaming: compiled graphs + Metal kernel fusion (GRU gate fusion disabled)
+- Offline: compiled conv graphs + Accelerate-optimized GRU = 0.467s for 52s audio
+- Bit-identical to MLX GPU output (correlation = 1.0000000)
+
+**MLX GPU — 2.0ms/hop streaming, 95x RT offline**
 - Streaming: lazy evaluation + Metal kernel fusion + fused GRU gates
-- Offline: Accelerate-optimized GRU (batch GPU input proj + CPU hidden proj)
+- Offline: Accelerate-optimized GRU (batch GPU input proj + CPU hidden proj) = 0.550s
 - Near-perfect quality: 0.9999984 correlation with PyTorch reference
 
 **CPU + Accelerate (Full Inference) — 8.024ms/hop, 1.2x RT**
@@ -109,10 +115,10 @@ The biggest offline optimization was porting the Accelerate-optimized GRU from m
 - Potential: vectorizing conv loops with CBLAS could bring latency under 1ms/hop
 
 **Hybrid (compile + CPU GRU) — 1.978ms/hop, 4.9x RT**
-- Uses the same MLX streamer with compile() preference enabled
-- Performance is nearly identical to MLX GPU (within noise), suggesting compile() graph fusion is already used in the throughput config
+- Uses the MLX streamer with compile() enabled and Metal GRU gate fusion disabled
+- Streaming performance is nearly identical to MLX GPU (~2ms/hop)
+- Offline is the fastest configuration: 0.467s (112x RT) due to compiled conv graphs + Accelerate GRU
 - Output is bit-identical to MLX GPU (correlation = 1.0000000)
-- A true hybrid (CPU GRU + compiled GPU convs) would require deeper integration
 
 **CoreML + ANE — 26.0s batch, 2.0x RT**
 - Uses `aufklarer/DeepFilterNet3-CoreML` pre-converted model from HuggingFace
@@ -125,11 +131,12 @@ The biggest offline optimization was porting the Accelerate-optimized GRU from m
 ### Offline vs Streaming
 
 The offline path processes all frames in a single batch with Accelerate-optimized GRU:
-- **Offline (MLX + Accelerate GRU)**: 0.466s for 52.1s audio = **112x RT**
+- **Offline (Hybrid + Accelerate GRU)**: 0.467s for 52.1s audio = **112x RT** (fastest)
+- **Offline (MLX + Accelerate GRU)**: 0.550s for 52.1s audio = **95x RT**
 - **Streaming (MLX)**: 18.4s for 52.1s audio = **2.8x RT**
-- **CoreML batch**: 27.756s for 52.1s audio = **1.9x RT**
+- **CoreML batch**: 29.4s for 52.1s audio = **1.8x RT**
 
-The **40x performance gap** between offline and streaming is due to: (1) batch GPU operations vs per-hop dispatch overhead, (2) Accelerate GRU eliminating sequential GPU dispatches in offline mode.
+The **~56x performance gap** between offline and streaming is due to: (1) batch GPU operations vs per-hop dispatch overhead, (2) Accelerate GRU eliminating sequential GPU dispatches in offline mode, (3) compiled graph fusion reducing conv dispatch count.
 
 ## Recommendations
 
@@ -137,11 +144,11 @@ The **40x performance gap** between offline and streaming is due to: (1) batch G
 
 | Use Case | Recommended Engine | Reason |
 |----------|-------------------|--------|
-| **Library/Framework** | MLX GPU | Most flexible, well-tested, easy to maintain |
+| **Offline batch processing** | Hybrid | Fastest: 0.467s (112x RT) with compiled graphs + Accelerate GRU |
+| **Library/Framework** | MLX GPU (throughput) | Production-ready, well-tested, 0.550s (95x RT) offline |
 | **Real-time streaming** | MLX GPU / Hybrid | 4.9x RT with ~2ms/hop steady-state latency |
 | **Lowest possible latency** | CPU + Accelerate (optimized) | Zero dispatch overhead, sub-100us per hop achievable with CBLAS |
-| **Offline batch processing** | MLX GPU (offline mode) | 33.5x RT with lazy evaluation batching |
-| **ANE/power-constrained** | CoreML + ANE | Runs on Neural Engine, lower power draw, but 2.0x RT |
+| **ANE/power-constrained** | CoreML + ANE | Runs on Neural Engine, lower power draw, but 1.8x RT |
 
 ### Key Takeaways
 
@@ -149,13 +156,13 @@ The **40x performance gap** between offline and streaming is due to: (1) batch G
 
 2. **CPU with full inference works but is slow with naive loops**. At 8ms/hop, the current CPU engine is barely real-time (1.2x). The bottleneck is scalar Swift loops for conv2d — vectorizing with CBLAS gemm could bring this under 1ms/hop.
 
-3. **The Hybrid approach provides no benefit over baseline MLX**. Simply enabling compile() doesn't meaningfully change performance, suggesting the throughput config already uses similar optimizations. Output is bit-identical to MLX GPU.
+3. **The Hybrid approach is the fastest for offline**. With Accelerate GRU enabled, the Hybrid configuration (compiled conv graphs + Accelerate GRU) achieves 0.467s (112x RT), beating MLX GPU's 0.550s (95x RT). The compiled graphs reduce conv dispatch overhead that the throughput config's Metal fused GRU gates don't address. Output is bit-identical to MLX GPU.
 
-4. **CoreML/ANE is batch-only and slower than MLX**. The pre-converted CoreML model has internal GRU states that prevent per-hop streaming. At 1.9x RT it's significantly slower than MLX's 33.5x offline mode. However, it uses the Neural Engine which frees GPU/CPU for other work and draws less power.
+4. **CoreML/ANE is batch-only and slower than MLX**. The pre-converted CoreML model has internal GRU states that prevent per-hop streaming. At 1.8x RT it's significantly slower than MLX's 112x offline mode. However, it uses the Neural Engine which frees GPU/CPU for other work and draws less power.
 
 5. **CoreML quality is lower due to FP16**. The CoreML model uses FP16 internally, resulting in 0.935 correlation (vs 0.999+ for MLX and 0.992 for CPU). The RMS ratio of 0.904 indicates the CoreML output is ~10% quieter than MLX.
 
-6. **Offline mode is excellent with Accelerate GRU**. At 112x RT (was 33.5x before optimization), the Accelerate-optimized GRU eliminates sequential GPU dispatches. This matches or exceeds mlx-audio-swift performance.
+6. **Offline mode is excellent with Accelerate GRU**. At 112x RT (was 33.5x before optimization), the Hybrid configuration with Accelerate-optimized GRU eliminates sequential GPU dispatches and compiles conv graphs. This matches or exceeds mlx-audio-swift performance.
 
 7. **CPU quality is good but not perfect**. The 0.992 correlation between CPU and MLX outputs indicates the reimplementation is correct in structure, with minor floating-point differences from accumulation order and potential subtle layer implementation differences.
 

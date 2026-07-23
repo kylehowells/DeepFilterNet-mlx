@@ -9,3 +9,6 @@ DerivedData/
 /outputs
 __pycache__/
 *.pyc
+/benchmark_results/
+/.cache/
+/models/

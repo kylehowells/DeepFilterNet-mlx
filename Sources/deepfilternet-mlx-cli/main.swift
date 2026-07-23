@@ -35,7 +35,7 @@ struct DeepFilterNetCLI: AsyncParsableCommand {
     var noDelayCompensation: Bool = false
 
     @Option(name: .long, help: "Materialize MLX graph state every N hops (lower reduces long-graph overhead)")
-    var materializeEveryHops: Int = 96
+    var materializeEveryHops: Int = 512
 
     @Flag(name: .long, help: "Enable stage skipping based on local SNR thresholds")
     var stageSkipping: Bool = false
