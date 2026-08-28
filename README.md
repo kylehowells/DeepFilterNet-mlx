@@ -176,3 +176,7 @@ DeepFilterNet-mlx is dual-licensed under either:
 - [MIT License](LICENSE-MIT)
 
 at your option. Copyright 2026 Kyle Howells. See [NOTICE](NOTICE).
+
+The DeepFilterNet model and original implementation are separate works,
+copyright their respective authors and contributors, and are distributed under
+the terms provided by the [original DeepFilterNet project](https://github.com/Rikorose/DeepFilterNet).
