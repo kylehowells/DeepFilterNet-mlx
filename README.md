@@ -167,3 +167,12 @@ python Scripts/convert_deepfilternet.py \
 - Targets `macOS 14+` and `iOS 17+`
 - Always build with `-c release` for Metal library support and performance
 - The Accelerate GRU optimization is only used for offline processing; streaming keeps Metal fused GRU gates (CPU transfer overhead per hop exceeds the dispatch savings)
+
+## License
+
+DeepFilterNet-mlx is dual-licensed under either:
+
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT License](LICENSE-MIT)
+
+at your option. Copyright 2026 Kyle Howells. See [NOTICE](NOTICE).
