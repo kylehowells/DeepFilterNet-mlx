@@ -1,0 +1,81 @@
+name: DeepFilterNetLiveBenchmark
+options:
+  bundleIdPrefix: "${DFN_BENCHMARK_BUNDLE_ID_PREFIX}"
+  deploymentTarget:
+    iOS: "17.0"
+packages:
+  DeepFilterNetMLX:
+    path: ..
+targets:
+  DeepFilterNetLiveBenchmarkMac:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - MacSources
+      - path: LocalModels/DeepFilterNet3-MLX
+        type: folder
+        buildPhase: resources
+      - path: LocalModels/DeepFilterNet3.mlpackage
+        buildPhase: sources
+      - path: LocalModels/CoreMLAuxiliary
+        type: folder
+        buildPhase: resources
+      - path: LocalModels/input.wav
+        buildPhase: resources
+    dependencies:
+      - package: DeepFilterNetMLX
+        product: DeepFilterNetMLX
+      - package: DeepFilterNetMLX
+        product: DeepFilterNetBenchmark
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "${DFN_BENCHMARK_MACOS_BUNDLE_ID}"
+        DEVELOPMENT_TEAM: "${DFN_DEVELOPMENT_TEAM}"
+        CODE_SIGN_STYLE: Automatic
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: YES
+  DeepFilterNetLiveBenchmark:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+      - path: LocalModels/DeepFilterNet3-MLX
+        type: folder
+        buildPhase: resources
+      - path: LocalModels/DeepFilterNet3.mlpackage
+        buildPhase: sources
+      - path: LocalModels/CoreMLAuxiliary
+        type: folder
+        buildPhase: resources
+      - path: LocalModels/input.wav
+        buildPhase: resources
+    dependencies:
+      - package: DeepFilterNetMLX
+        product: DeepFilterNetMLX
+      - package: DeepFilterNetMLX
+        product: DeepFilterNetBenchmark
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "${DFN_BENCHMARK_IOS_BUNDLE_ID}"
+        DEVELOPMENT_TEAM: "${DFN_DEVELOPMENT_TEAM}"
+        CODE_SIGN_STYLE: Automatic
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: NO
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+schemes:
+  DeepFilterNetLiveBenchmarkMac:
+    build:
+      targets:
+        DeepFilterNetLiveBenchmarkMac: all
+    run:
+      config: Release
+  DeepFilterNetLiveBenchmark:
+    build:
+      targets:
+        DeepFilterNetLiveBenchmark: all
+    run:
+      config: Release

@@ -24,6 +24,13 @@ Benchmarked on Apple Silicon with a 52-second audio file (48kHz, mono):
 | MLX GPU / Hybrid | ~2.0ms | 4.9x |
 | CPU + Accelerate | ~8.0ms | 1.2x |
 
+On an M1 iPad Pro, a wall-clock microphone simulation measured MLX at 5.33ms
+p99 compute and 35.90ms p99 capture-to-output latency. CPU + Accelerate measured
+8.53ms and 38.74ms respectively. The available Core ML model produced no audio
+during capture because its recurrent state is internal and batch-only. See
+[docs/live-device-benchmark.md](docs/live-device-benchmark.md) for the full Mac
+and iPad results and recommendation.
+
 ### Output Quality
 
 | Comparison | Correlation |
@@ -61,6 +68,7 @@ See [docs/performance-optimizations.md](docs/performance-optimizations.md) for a
 | `Sources/deepfilternet-mlx-cli` | CLI tool for file enhancement |
 | `Sources/DeepFilterNetBenchmark` | Benchmark framework with 4 engine implementations |
 | `Sources/deepfilternet-benchmark-cli` | Benchmark CLI tool |
+| `BenchmarkApp` | XcodeGen-based macOS/iOS live-device benchmark app |
 | `Scripts/` | Python utilities (weight conversion, CoreML conversion, benchmark graphs) |
 | `Tests/DeepFilterNetMLXTests` | Smoke tests |
 | `docs/` | Performance reports and optimization documentation |
@@ -145,6 +153,11 @@ swift build -c release --product deepfilternet-benchmark
 # Run all engines
 .build/arm64-apple-macosx/release/deepfilternet-benchmark /path/to/test.wav \
   --engines all --runs 3 --save-output
+
+# Simulate 10 seconds of live 48kHz microphone callbacks. This reports
+# processing jitter, deadline misses, queue delay, and capture-to-output latency.
+.build/arm64-apple-macosx/release/deepfilternet-benchmark /path/to/test.wav \
+  --engines all --skip-offline --skip-streaming --live --live-duration 10
 
 # Run specific engines
 .build/arm64-apple-macosx/release/deepfilternet-benchmark /path/to/test.wav \

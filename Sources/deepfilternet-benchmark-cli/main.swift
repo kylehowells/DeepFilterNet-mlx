@@ -44,6 +44,12 @@ struct BenchmarkCLI: AsyncParsableCommand {
     @Flag(name: .long, help: "Save streaming output audio for quality comparison")
     var saveOutput: Bool = false
 
+    @Flag(name: .long, help: "Pace input on a real microphone clock and measure capture-to-output latency")
+    var live: Bool = false
+
+    @Option(name: .long, help: "Maximum audio duration for the live-clock benchmark")
+    var liveDuration: Double?
+
     mutating func run() async throws {
         let inputURL = URL(fileURLWithPath: input).standardizedFileURL
         guard FileManager.default.fileExists(atPath: inputURL.path) else {
@@ -110,6 +116,7 @@ struct BenchmarkCLI: AsyncParsableCommand {
         // Run benchmarks
         var offlineResults = [OfflineBenchmarkResult]()
         var streamingResults = [StreamingBenchmarkResult]()
+        var liveResults = [LiveBenchmarkResult]()
 
         for (displayName, engine) in engineInstances {
             print("--- \(displayName) ---")
@@ -140,6 +147,19 @@ struct BenchmarkCLI: AsyncParsableCommand {
                     streamingResults.append(result)
                 } catch {
                     print("  Streaming failed: \(error)")
+                }
+            }
+
+            if live {
+                do {
+                    let result = try runner.benchmarkLive(
+                        engine: engine,
+                        maximumDurationSeconds: liveDuration,
+                        verbose: true
+                    )
+                    liveResults.append(result)
+                } catch {
+                    print("  Live benchmark failed: \(error)")
                 }
             }
 
@@ -188,7 +208,8 @@ struct BenchmarkCLI: AsyncParsableCommand {
             sampleRate: modelRuntime.sampleRate,
             modelVersion: modelRuntime.modelVersion,
             offlineResults: offlineResults,
-            streamingResults: streamingResults
+            streamingResults: streamingResults,
+            liveResults: liveResults
         )
 
         // Save JSON results
@@ -198,14 +219,14 @@ struct BenchmarkCLI: AsyncParsableCommand {
         print("Results saved to: \(jsonURL.path)")
 
         // Print summary
-        printSummary(offlineResults: offlineResults, streamingResults: streamingResults)
+        printSummary(offlineResults: offlineResults, streamingResults: streamingResults, liveResults: liveResults)
 
         print()
         print("To generate graphs, run:")
         print("  python Scripts/generate_benchmark_graphs.py \(jsonURL.path)")
     }
 
-    func printSummary(offlineResults: [OfflineBenchmarkResult], streamingResults: [StreamingBenchmarkResult]) {
+    func printSummary(offlineResults: [OfflineBenchmarkResult], streamingResults: [StreamingBenchmarkResult], liveResults: [LiveBenchmarkResult]) {
         print()
         print("=== SUMMARY ===")
         print()
@@ -241,6 +262,17 @@ struct BenchmarkCLI: AsyncParsableCommand {
             if let bestRT = streamingResults.max(by: { $0.realtimeFactor < $1.realtimeFactor }) {
                 let rt = String(format: "%.1f", bestRT.realtimeFactor)
                 print("Best overall throughput: \(bestRT.engineType.displayName) (\(rt)x realtime)")
+            }
+        }
+
+        if !liveResults.isEmpty {
+            print()
+            print("Live Microphone Simulation:")
+            for r in liveResults {
+                let compute = String(format: "%.3f/%.3f/%.3f", r.processingLatencyP50Seconds * 1000.0, r.processingLatencyP95Seconds * 1000.0, r.processingLatencyP99Seconds * 1000.0)
+                let output = r.inputToOutputLatencyP95Seconds.map { String(format: "%.3fms", $0 * 1000.0) } ?? "no output"
+                let miss = String(format: "%.2f%%", r.deadlineMissRate * 100.0)
+                print("  \(r.engineType.displayName): compute p50/p95/p99 \(compute)ms | output p95 \(output) | misses \(miss) | live \(r.isLiveCapable ? "yes" : "no")")
             }
         }
     }

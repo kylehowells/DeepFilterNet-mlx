@@ -112,6 +112,17 @@ public final class CoreMLStreamingEngine: StreamingEngine {
     private static let coreMLRepoID = "aufklarer/DeepFilterNet3-CoreML"
 
     private func loadCoreMLModel() throws {
+        if let bundledModel = Bundle.main.url(forResource: "DeepFilterNet3", withExtension: "mlmodelc") {
+            print("  [CoreML] Loading bundled compiled model from: \(bundledModel.path)")
+            let config = MLModelConfiguration()
+            config.computeUnits = .all
+            coreMLModel = try MLModel(contentsOf: bundledModel, configuration: config)
+            if let auxiliaryDirectory = Bundle.main.url(forResource: "CoreMLAuxiliary", withExtension: nil) {
+                loadAuxiliaryData(from: auxiliaryDirectory)
+            }
+            return
+        }
+
         let cacheDir = getCacheDirectory()
 
         let mlmodelcPath = cacheDir.appendingPathComponent("DeepFilterNet3.mlmodelc")
@@ -154,6 +165,10 @@ public final class CoreMLStreamingEngine: StreamingEngine {
     }
 
     private func getCacheDirectory() -> URL {
+        let customCache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("DeepFilterNet3-CoreML")
+
+#if os(macOS)
         // Check several locations in priority order:
         // 1. HuggingFace cache (standard location)
         let hfCache = FileManager.default.homeDirectoryForCurrentUser
@@ -170,9 +185,6 @@ public final class CoreMLStreamingEngine: StreamingEngine {
         }
 
         // 2. Custom cache directory
-        let customCache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("DeepFilterNet3-CoreML")
-
         if FileManager.default.fileExists(atPath: customCache.path) {
             return customCache
         }
@@ -186,6 +198,7 @@ public final class CoreMLStreamingEngine: StreamingEngine {
         if FileManager.default.fileExists(atPath: deepfilterCache.path) {
             return deepfilterCache
         }
+#endif
 
         // Return the custom cache path (will be created on download)
         return customCache
@@ -630,9 +643,18 @@ public final class CoreMLStreamingEngine: StreamingEngine {
         _ array: MLMultiArray, into output: inout [Float], count: Int
     ) {
         if array.dataType == .float16 {
-            let ptr = array.dataPointer.assumingMemoryBound(to: Float16.self)
-            for i in 0..<count {
-                output[i] = Float(ptr[i])
+            var source = vImage_Buffer(
+                data: array.dataPointer,
+                height: 1,
+                width: vImagePixelCount(count),
+                rowBytes: count * MemoryLayout<UInt16>.stride)
+            output.withUnsafeMutableBytes { bytes in
+                var destination = vImage_Buffer(
+                    data: bytes.baseAddress,
+                    height: 1,
+                    width: vImagePixelCount(count),
+                    rowBytes: count * MemoryLayout<Float>.stride)
+                vImageConvert_Planar16FtoPlanarF(&source, &destination, vImage_Flags(kvImageNoFlags))
             }
         } else {
             let ptr = array.dataPointer.assumingMemoryBound(to: Float.self)

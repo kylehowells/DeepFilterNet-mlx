@@ -12,3 +12,5 @@ __pycache__/
 /benchmark_results/
 /.cache/
 /models/
+/BenchmarkApp/DerivedData*/
+/BenchmarkApp/DeepFilterNetLiveBenchmark.xcodeproj/

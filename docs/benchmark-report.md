@@ -4,6 +4,10 @@
 
 This report compares four streaming engine implementations for DeepFilterNet real-time speech enhancement on Apple Silicon (M-series Mac).
 
+For the later wall-clock microphone simulation on both Mac and M1 iPad Pro, see
+[live-device-benchmark.md](live-device-benchmark.md). That device test supersedes
+the real-time engine recommendation in this older throughput-focused report.
+
 | Engine | Description | Implementation |
 |--------|-------------|----------------|
 | **MLX GPU** | Current MLX implementation with Metal kernel fusion | GPU dispatch per-hop, ~200+ ops/hop |
@@ -147,18 +151,18 @@ The **~56x performance gap** between offline and streaming is due to: (1) batch 
 | **Offline batch processing** | Hybrid | Fastest: 0.467s (112x RT) with compiled graphs + Accelerate GRU |
 | **Library/Framework** | MLX GPU (throughput) | Production-ready, well-tested, 0.550s (95x RT) offline |
 | **Real-time streaming** | MLX GPU / Hybrid | 4.9x RT with ~2ms/hop steady-state latency |
-| **Lowest possible latency** | CPU + Accelerate (optimized) | Zero dispatch overhead, sub-100us per hop achievable with CBLAS |
-| **ANE/power-constrained** | CoreML + ANE | Runs on Neural Engine, lower power draw, but 1.8x RT |
+| **Lowest measured live latency** | MLX GPU | Best production result in the Mac and iPad wall-clock test |
+| **ANE/power-constrained** | None currently | Available Core ML artifact is batch-only and cannot feed live dictation |
 
 ### Key Takeaways
 
 1. **For streaming, dispatch overhead dominates compute**. The model is tiny (~1.5 MFLOP/hop) but launching 200+ GPU operations per hop costs ~2ms vs ~8ms for naive CPU inference. Vectorized CPU inference would be significantly faster.
 
-2. **CPU with full inference works but is slow with naive loops**. At 8ms/hop, the current CPU engine is barely real-time (1.2x). The bottleneck is scalar Swift loops for conv2d — vectorizing with CBLAS gemm could bring this under 1ms/hop.
+2. **CPU with full inference works but is slow with naive loops**. At roughly 8ms/hop, the current CPU engine is barely real-time. Its scalar Swift conv2d loops leave optimization opportunities, but their benefit must be measured rather than assumed.
 
 3. **The Hybrid approach is the fastest for offline**. With Accelerate GRU enabled, the Hybrid configuration (compiled conv graphs + Accelerate GRU) achieves 0.467s (112x RT), beating MLX GPU's 0.550s (95x RT). The compiled graphs reduce conv dispatch overhead that the throughput config's Metal fused GRU gates don't address. Output is bit-identical to MLX GPU.
 
-4. **CoreML/ANE is batch-only and slower than MLX**. The pre-converted CoreML model has internal GRU states that prevent per-hop streaming. At 1.8x RT it's significantly slower than MLX's 112x offline mode. However, it uses the Neural Engine which frees GPU/CPU for other work and draws less power.
+4. **CoreML/ANE is batch-only and unsuitable for live dictation**. The pre-converted CoreML model has internal GRU states that prevent valid per-hop streaming. Its energy use was not measured, so no power advantage is claimed here.
 
 5. **CoreML quality is lower due to FP16**. The CoreML model uses FP16 internally, resulting in 0.935 correlation (vs 0.999+ for MLX and 0.992 for CPU). The RMS ratio of 0.904 indicates the CoreML output is ~10% quieter than MLX.
 
