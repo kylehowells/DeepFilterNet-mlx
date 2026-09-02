@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
         .library(name: "DeepFilterNetMLX", targets: ["DeepFilterNetMLX"]),
+        .library(name: "DeepFilterNetCoreML", targets: ["DeepFilterNetCoreML"]),
         .library(name: "DeepFilterNetBenchmark", targets: ["DeepFilterNetBenchmark"]),
         .executable(name: "deepfilternet-mlx", targets: ["deepfilternet-mlx"]),
         .executable(name: "deepfilternet-benchmark", targets: ["deepfilternet-benchmark"]),
@@ -36,9 +37,19 @@ let package = Package(
             path: "Sources/deepfilternet-mlx-cli"
         ),
         .target(
+            name: "DeepFilterNetCoreML",
+            dependencies: [
+                "DeepFilterNetMLX",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "HuggingFace", package: "swift-huggingface"),
+            ],
+            path: "Sources/DeepFilterNetCoreML"
+        ),
+        .target(
             name: "DeepFilterNetBenchmark",
             dependencies: [
                 "DeepFilterNetMLX",
+                "DeepFilterNetCoreML",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXFast", package: "mlx-swift"),
@@ -49,6 +60,7 @@ let package = Package(
             name: "deepfilternet-benchmark",
             dependencies: [
                 "DeepFilterNetBenchmark",
+                "DeepFilterNetCoreML",
                 "DeepFilterNetMLX",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "MLX", package: "mlx-swift"),
@@ -57,8 +69,16 @@ let package = Package(
         ),
         .testTarget(
             name: "DeepFilterNetMLXTests",
-            dependencies: ["DeepFilterNetMLX"],
+            dependencies: [
+                "DeepFilterNetMLX",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
             path: "Tests/DeepFilterNetMLXTests"
+        ),
+        .testTarget(
+            name: "DeepFilterNetCoreMLTests",
+            dependencies: ["DeepFilterNetCoreML"],
+            path: "Tests/DeepFilterNetCoreMLTests"
         ),
     ]
 )

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Compare PyTorch and MLX DeepFilterNet outputs.
+Compare a reference DeepFilterNet output with any candidate implementation.
 
 Generates multiple metrics and visualizations:
 1. Waveform comparison (time domain)
@@ -11,12 +11,12 @@ Generates multiple metrics and visualizations:
 """
 
 import argparse
+import json
 from pathlib import Path
 
 import librosa
 import matplotlib.pyplot as plt
 import numpy as np
-import soundfile as sf
 from matplotlib.patches import Patch
 from scipy import signal
 
@@ -57,45 +57,47 @@ def compute_rms_energy(
 
 
 def compute_metrics(
-    orig: np.ndarray, pytorch: np.ndarray, mlx: np.ndarray, sr: int = 48000
+    orig: np.ndarray, reference: np.ndarray, candidate: np.ndarray, sr: int = 48000
 ):
-    """Compute comparison metrics between original, PyTorch, and MLX outputs."""
+    """Compute comparison metrics between original, reference, and candidate."""
     metrics = {}
 
     # 1. Overall RMS
     metrics["rms_original"] = np.sqrt(np.mean(orig**2))
-    metrics["rms_pytorch"] = np.sqrt(np.mean(pytorch**2))
-    metrics["rms_mlx"] = np.sqrt(np.mean(mlx**2))
+    metrics["rms_reference"] = np.sqrt(np.mean(reference**2))
+    metrics["rms_candidate"] = np.sqrt(np.mean(candidate**2))
 
     # 2. Noise reduction (estimated)
-    noise_pytorch = orig[: len(pytorch)] - pytorch
-    noise_mlx = orig[: len(mlx)] - mlx
-    metrics["noise_rms_pytorch"] = np.sqrt(np.mean(noise_pytorch**2))
-    metrics["noise_rms_mlx"] = np.sqrt(np.mean(noise_mlx**2))
+    noise_reference = orig[: len(reference)] - reference
+    noise_candidate = orig[: len(candidate)] - candidate
+    metrics["noise_rms_reference"] = np.sqrt(np.mean(noise_reference**2))
+    metrics["noise_rms_candidate"] = np.sqrt(np.mean(noise_candidate**2))
 
-    # 3. Correlation between PyTorch and MLX
-    min_len = min(len(pytorch), len(mlx))
-    corr = np.corrcoef(pytorch[:min_len], mlx[:min_len])[0, 1]
+    # 3. Correlation between reference and candidate
+    min_len = min(len(reference), len(candidate))
+    corr = np.corrcoef(reference[:min_len], candidate[:min_len])[0, 1]
     metrics["correlation"] = corr
 
     # 4. Mean Absolute Error
-    metrics["mae"] = np.mean(np.abs(pytorch[:min_len] - mlx[:min_len]))
+    metrics["mae"] = np.mean(np.abs(reference[:min_len] - candidate[:min_len]))
 
     # 5. Mean Squared Error
-    metrics["mse"] = np.mean((pytorch[:min_len] - mlx[:min_len]) ** 2)
+    metrics["mse"] = np.mean((reference[:min_len] - candidate[:min_len]) ** 2)
 
     # 6. Max absolute difference
-    metrics["max_abs_diff"] = np.max(np.abs(pytorch[:min_len] - mlx[:min_len]))
+    metrics["max_abs_diff"] = np.max(
+        np.abs(reference[:min_len] - candidate[:min_len])
+    )
 
     # 7. Signal-to-error ratio
-    signal_power = np.mean(pytorch[:min_len] ** 2)
-    error_power = np.mean((pytorch[:min_len] - mlx[:min_len]) ** 2)
+    signal_power = np.mean(reference[:min_len] ** 2)
+    error_power = np.mean((reference[:min_len] - candidate[:min_len]) ** 2)
     metrics["ser_db"] = 10 * np.log10(signal_power / (error_power + 1e-10))
 
     # 8. Spectral convergence
-    _, _, spec_pytorch = compute_stft(pytorch[:min_len])
-    _, _, spec_mlx = compute_stft(mlx[:min_len])
-    spec_diff = np.abs(spec_pytorch - spec_mlx[:, :min_len])
+    _, _, spec_reference = compute_stft(reference[:min_len])
+    _, _, spec_candidate = compute_stft(candidate[:min_len])
+    spec_diff = np.abs(spec_reference - spec_candidate)
     metrics["spectral_mae"] = np.mean(spec_diff)
     metrics["spectral_max_diff"] = np.max(spec_diff)
 
@@ -103,7 +105,13 @@ def compute_metrics(
 
 
 def plot_waveform_comparison(
-    orig: np.ndarray, pytorch: np.ndarray, mlx: np.ndarray, sr: int, output_path: str
+    orig: np.ndarray,
+    reference: np.ndarray,
+    candidate: np.ndarray,
+    sr: int,
+    output_path: str,
+    reference_label: str,
+    candidate_label: str,
 ):
     """Plot waveform comparison."""
     fig, axes = plt.subplots(3, 1, figsize=(15, 8))
@@ -113,8 +121,8 @@ def plot_waveform_comparison(
     # Plot first 1 second
     samples = sr
     axes[0].plot(t[:samples], orig[:samples], "b-", alpha=0.7, label="Original")
-    axes[0].plot(t[:samples], pytorch[:samples], "r-", alpha=0.5, label="PyTorch")
-    axes[0].plot(t[:samples], mlx[:samples], "g-", alpha=0.5, label="MLX")
+    axes[0].plot(t[:samples], reference[:samples], "r-", alpha=0.5, label=reference_label)
+    axes[0].plot(t[:samples], candidate[:samples], "g-", alpha=0.5, label=candidate_label)
     axes[0].set_xlabel("Time (s)")
     axes[0].set_ylabel("Amplitude")
     axes[0].set_title("Waveform Comparison (First 1 second)")
@@ -123,8 +131,8 @@ def plot_waveform_comparison(
 
     # Full audio
     axes[1].plot(t, orig, "b-", alpha=0.7, label="Original")
-    axes[1].plot(t, pytorch, "r-", alpha=0.5, label="PyTorch")
-    axes[1].plot(t, mlx, "g-", alpha=0.5, label="MLX")
+    axes[1].plot(t, reference, "r-", alpha=0.5, label=reference_label)
+    axes[1].plot(t, candidate, "g-", alpha=0.5, label=candidate_label)
     axes[1].set_xlabel("Time (s)")
     axes[1].set_ylabel("Amplitude")
     axes[1].set_title("Waveform Comparison (Full Audio)")
@@ -132,12 +140,12 @@ def plot_waveform_comparison(
     axes[1].grid(True, alpha=0.3)
 
     # Difference signal
-    min_len = min(len(pytorch), len(mlx))
-    diff = pytorch[:min_len] - mlx[:min_len]
+    min_len = min(len(reference), len(candidate))
+    diff = reference[:min_len] - candidate[:min_len]
     axes[2].plot(t[:min_len], diff, "purple", alpha=0.8)
     axes[2].set_xlabel("Time (s)")
     axes[2].set_ylabel("Difference")
-    axes[2].set_title("PyTorch - MLX Difference")
+    axes[2].set_title(f"{reference_label} - {candidate_label} Difference")
     axes[2].grid(True, alpha=0.3)
 
     # Add zero line
@@ -150,7 +158,13 @@ def plot_waveform_comparison(
 
 
 def plot_spectrogram_comparison(
-    orig: np.ndarray, pytorch: np.ndarray, mlx: np.ndarray, sr: int, output_path: str
+    orig: np.ndarray,
+    reference: np.ndarray,
+    candidate: np.ndarray,
+    sr: int,
+    output_path: str,
+    reference_label: str,
+    candidate_label: str,
 ):
     """Plot spectrogram comparison."""
     fig, axes = plt.subplots(2, 3, figsize=(18, 8))
@@ -168,40 +182,40 @@ def plot_spectrogram_comparison(
     axes[0, 0].set_ylabel("Frequency (Hz)")
     plt.colorbar(im0, ax=axes[0, 0], label="dB")
 
-    # PyTorch
-    _, _, spec_pt = compute_stft(pytorch)
+    # Reference
+    _, _, spec_pt = compute_stft(reference)
     spec_db_pt = compute_spectrogram_db(spec_pt)
     im1 = axes[0, 1].pcolormesh(
         t, f, spec_db_pt, shading="gouraud", vmin=vmin, vmax=vmax, cmap="viridis"
     )
-    axes[0, 1].set_title("PyTorch Enhanced")
+    axes[0, 1].set_title(f"{reference_label} Enhanced")
     axes[0, 1].set_xlabel("Time (s)")
     axes[0, 1].set_ylabel("Frequency (Hz)")
     plt.colorbar(im1, ax=axes[0, 1], label="dB")
 
-    # MLX
-    _, _, spec_mlx = compute_stft(mlx)
-    spec_db_mlx = compute_spectrogram_db(spec_mlx)
+    # Candidate
+    _, _, spec_candidate = compute_stft(candidate)
+    spec_db_candidate = compute_spectrogram_db(spec_candidate)
     im2 = axes[0, 2].pcolormesh(
-        t, f, spec_db_mlx, shading="gouraud", vmin=vmin, vmax=vmax, cmap="viridis"
+        t, f, spec_db_candidate, shading="gouraud", vmin=vmin, vmax=vmax, cmap="viridis"
     )
-    axes[0, 2].set_title("MLX Enhanced")
+    axes[0, 2].set_title(f"{candidate_label} Enhanced")
     axes[0, 2].set_xlabel("Time (s)")
     axes[0, 2].set_ylabel("Frequency (Hz)")
     plt.colorbar(im2, ax=axes[0, 2], label="dB")
 
-    # Difference PyTorch - MLX
-    min_len = min(spec_db_pt.shape[1], spec_db_mlx.shape[1])
-    spec_diff = spec_db_pt[:, :min_len] - spec_db_mlx[:, :min_len]
+    # Difference Reference - Candidate
+    min_len = min(spec_db_pt.shape[1], spec_db_candidate.shape[1])
+    spec_diff = spec_db_pt[:, :min_len] - spec_db_candidate[:, :min_len]
     im3 = axes[1, 0].pcolormesh(
         t[:min_len], f, spec_diff, shading="gouraud", vmin=-20, vmax=20, cmap="RdBu_r"
     )
-    axes[1, 0].set_title("PyTorch - MLX Difference (dB)")
+    axes[1, 0].set_title(f"{reference_label} - {candidate_label} Difference (dB)")
     axes[1, 0].set_xlabel("Time (s)")
     axes[1, 0].set_ylabel("Frequency (Hz)")
     plt.colorbar(im3, ax=axes[1, 0], label="dB diff")
 
-    # Reduction (Original - Enhanced) - PyTorch
+    # Reduction (Original - Enhanced) - Reference
     reduction_pt = spec_db[:, :min_len] - spec_db_pt[:, :min_len]
     im4 = axes[1, 1].pcolormesh(
         t[:min_len],
@@ -212,23 +226,23 @@ def plot_spectrogram_comparison(
         vmax=40,
         cmap="coolwarm",
     )
-    axes[1, 1].set_title("Noise Reduction (PyTorch)")
+    axes[1, 1].set_title(f"Noise Reduction ({reference_label})")
     axes[1, 1].set_xlabel("Time (s)")
     axes[1, 1].set_ylabel("Frequency (Hz)")
     plt.colorbar(im4, ax=axes[1, 1], label="dB reduction")
 
-    # Reduction (Original - Enhanced) - MLX
-    reduction_mlx = spec_db[:, :min_len] - spec_db_mlx[:, :min_len]
+    # Reduction (Original - Enhanced) - Candidate
+    reduction_candidate = spec_db[:, :min_len] - spec_db_candidate[:, :min_len]
     im5 = axes[1, 2].pcolormesh(
         t[:min_len],
         f,
-        reduction_mlx,
+        reduction_candidate,
         shading="gouraud",
         vmin=-40,
         vmax=40,
         cmap="coolwarm",
     )
-    axes[1, 2].set_title("Noise Reduction (MLX)")
+    axes[1, 2].set_title(f"Noise Reduction ({candidate_label})")
     axes[1, 2].set_xlabel("Time (s)")
     axes[1, 2].set_ylabel("Frequency (Hz)")
     plt.colorbar(im5, ax=axes[1, 2], label="dB reduction")
@@ -240,23 +254,29 @@ def plot_spectrogram_comparison(
 
 
 def plot_rms_comparison(
-    orig: np.ndarray, pytorch: np.ndarray, mlx: np.ndarray, sr: int, output_path: str
+    orig: np.ndarray,
+    reference: np.ndarray,
+    candidate: np.ndarray,
+    sr: int,
+    output_path: str,
+    reference_label: str,
+    candidate_label: str,
 ):
     """Plot RMS energy comparison."""
     fig, axes = plt.subplots(2, 1, figsize=(15, 6))
 
     # Compute RMS
     rms_orig = compute_rms_energy(orig)
-    rms_pytorch = compute_rms_energy(pytorch)
-    rms_mlx = compute_rms_energy(mlx)
+    rms_reference = compute_rms_energy(reference)
+    rms_candidate = compute_rms_energy(candidate)
 
     # Time axis for RMS
     hop = 2400
     t_rms = np.arange(len(rms_orig)) * hop / sr
 
     axes[0].plot(t_rms, rms_orig, "b-", label="Original", alpha=0.8)
-    axes[0].plot(t_rms, rms_pytorch[: len(rms_orig)], "r-", label="PyTorch", alpha=0.8)
-    axes[0].plot(t_rms, rms_mlx[: len(rms_orig)], "g-", label="MLX", alpha=0.8)
+    axes[0].plot(t_rms, rms_reference[: len(rms_orig)], "r-", label=reference_label, alpha=0.8)
+    axes[0].plot(t_rms, rms_candidate[: len(rms_orig)], "g-", label=candidate_label, alpha=0.8)
     axes[0].set_xlabel("Time (s)")
     axes[0].set_ylabel("RMS Energy")
     axes[0].set_title("RMS Energy Over Time")
@@ -264,13 +284,18 @@ def plot_rms_comparison(
     axes[0].grid(True, alpha=0.3)
 
     # RMS Difference
-    min_len = min(len(rms_pytorch), len(rms_mlx), len(rms_orig))
-    rms_diff = rms_pytorch[:min_len] - rms_mlx[:min_len]
-    axes[1].plot(t_rms[:min_len], rms_diff, "purple", label="PyTorch - MLX")
+    min_len = min(len(rms_reference), len(rms_candidate), len(rms_orig))
+    rms_diff = rms_reference[:min_len] - rms_candidate[:min_len]
+    axes[1].plot(
+        t_rms[:min_len],
+        rms_diff,
+        "purple",
+        label=f"{reference_label} - {candidate_label}",
+    )
     axes[1].axhline(y=0, color="k", linestyle="--", alpha=0.5)
     axes[1].set_xlabel("Time (s)")
     axes[1].set_ylabel("RMS Difference")
-    axes[1].set_title("RMS Difference (PyTorch - MLX)")
+    axes[1].set_title(f"RMS Difference ({reference_label} - {candidate_label})")
     axes[1].grid(True, alpha=0.3)
 
     plt.tight_layout()
@@ -279,37 +304,43 @@ def plot_rms_comparison(
     print(f"Saved RMS comparison: {output_path}")
 
 
-def plot_correlation_scatter(pytorch: np.ndarray, mlx: np.ndarray, output_path: str):
-    """Plot scatter plot showing correlation between PyTorch and MLX."""
+def plot_correlation_scatter(
+    reference: np.ndarray,
+    candidate: np.ndarray,
+    output_path: str,
+    reference_label: str,
+    candidate_label: str,
+):
+    """Plot scatter plot showing correlation between Reference and Candidate."""
     fig, axes = plt.subplots(1, 2, figsize=(14, 6))
 
-    min_len = min(len(pytorch), len(mlx))
-    pt_samples = pytorch[:min_len]
-    mlx_samples = mlx[:min_len]
+    min_len = min(len(reference), len(candidate))
+    pt_samples = reference[:min_len]
+    candidate_samples = candidate[:min_len]
 
     # Downsample for plotting
     step = max(1, min_len // 10000)
     pt_plot = pt_samples[::step]
-    mlx_plot = mlx_samples[::step]
+    candidate_plot = candidate_samples[::step]
 
     # Scatter plot
-    axes[0].scatter(pt_plot, mlx_plot, alpha=0.1, s=1)
+    axes[0].scatter(pt_plot, candidate_plot, alpha=0.1, s=1)
     axes[0].plot([-1, 1], [-1, 1], "r--", label="y=x")
-    axes[0].set_xlabel("PyTorch Output")
-    axes[0].set_ylabel("MLX Output")
+    axes[0].set_xlabel(f"{reference_label} Output")
+    axes[0].set_ylabel(f"{candidate_label} Output")
     axes[0].set_title("Sample-by-Sample Correlation")
     axes[0].legend()
     axes[0].grid(True, alpha=0.3)
     axes[0].set_aspect("equal")
 
     # Histogram of differences
-    diff = pt_samples - mlx_samples
+    diff = pt_samples - candidate_samples
     axes[1].hist(diff, bins=100, density=True, alpha=0.7, color="purple")
     axes[1].axvline(x=0, color="r", linestyle="--", label="Zero")
     axes[1].axvline(
         x=np.mean(diff), color="g", linestyle="-", label=f"Mean: {np.mean(diff):.6f}"
     )
-    axes[1].set_xlabel("Difference (PyTorch - MLX)")
+    axes[1].set_xlabel(f"Difference ({reference_label} - {candidate_label})")
     axes[1].set_ylabel("Density")
     axes[1].set_title("Distribution of Differences")
     axes[1].legend()
@@ -322,25 +353,31 @@ def plot_correlation_scatter(pytorch: np.ndarray, mlx: np.ndarray, output_path: 
 
 
 def plot_noise_reduction_overlay(
-    orig: np.ndarray, pytorch: np.ndarray, mlx: np.ndarray, sr: int, output_path: str
+    orig: np.ndarray,
+    reference: np.ndarray,
+    candidate: np.ndarray,
+    sr: int,
+    output_path: str,
+    reference_label: str,
+    candidate_label: str,
 ):
-    """Plot overlay of PyTorch and MLX noise-reduction maps plus their difference."""
+    """Plot overlay of Reference and Candidate noise-reduction maps plus their difference."""
     fig, axes = plt.subplots(1, 2, figsize=(16, 6))
 
     # STFT and dB spectrograms
     f, t, spec_orig = compute_stft(orig, sr=sr)
-    _, _, spec_pt = compute_stft(pytorch, sr=sr)
-    _, _, spec_mlx = compute_stft(mlx, sr=sr)
+    _, _, spec_pt = compute_stft(reference, sr=sr)
+    _, _, spec_candidate = compute_stft(candidate, sr=sr)
     spec_db_orig = compute_spectrogram_db(spec_orig)
     spec_db_pt = compute_spectrogram_db(spec_pt)
-    spec_db_mlx = compute_spectrogram_db(spec_mlx)
+    spec_db_candidate = compute_spectrogram_db(spec_candidate)
 
-    min_len = min(spec_db_orig.shape[1], spec_db_pt.shape[1], spec_db_mlx.shape[1])
+    min_len = min(spec_db_orig.shape[1], spec_db_pt.shape[1], spec_db_candidate.shape[1])
     t_plot = t[:min_len]
     reduction_pt = spec_db_orig[:, :min_len] - spec_db_pt[:, :min_len]
-    reduction_mlx = spec_db_orig[:, :min_len] - spec_db_mlx[:, :min_len]
+    reduction_candidate = spec_db_orig[:, :min_len] - spec_db_candidate[:, :min_len]
 
-    # Overlay map: red=PyTorch, blue=MLX
+    # Overlay map: red=Reference, blue=Candidate
     vmin, vmax = -40, 40
     axes[0].pcolormesh(
         t_plot,
@@ -355,30 +392,32 @@ def plot_noise_reduction_overlay(
     axes[0].pcolormesh(
         t_plot,
         f,
-        reduction_mlx,
+        reduction_candidate,
         shading="gouraud",
         vmin=vmin,
         vmax=vmax,
         cmap="Blues",
         alpha=0.45,
     )
-    axes[0].set_title("Noise Reduction Overlay (PyTorch vs MLX)")
+    axes[0].set_title(f"Noise Reduction Overlay ({reference_label} vs {candidate_label})")
     axes[0].set_xlabel("Time (s)")
     axes[0].set_ylabel("Frequency (Hz)")
     axes[0].legend(
         handles=[
-            Patch(facecolor="red", alpha=0.45, label="PyTorch"),
-            Patch(facecolor="blue", alpha=0.45, label="MLX"),
+            Patch(facecolor="red", alpha=0.45, label=reference_label),
+            Patch(facecolor="blue", alpha=0.45, label=candidate_label),
         ],
         loc="upper right",
     )
 
     # Difference map in dB reduction space
-    reduction_diff = reduction_pt - reduction_mlx
+    reduction_diff = reduction_pt - reduction_candidate
     im = axes[1].pcolormesh(
         t_plot, f, reduction_diff, shading="gouraud", vmin=-20, vmax=20, cmap="RdBu_r"
     )
-    axes[1].set_title("Noise Reduction Difference (PyTorch - MLX)")
+    axes[1].set_title(
+        f"Noise Reduction Difference ({reference_label} - {candidate_label})"
+    )
     axes[1].set_xlabel("Time (s)")
     axes[1].set_ylabel("Frequency (Hz)")
     plt.colorbar(im, ax=axes[1], label="dB reduction diff")
@@ -390,25 +429,31 @@ def plot_noise_reduction_overlay(
 
 
 def plot_noise_reduction_absdiff(
-    orig: np.ndarray, pytorch: np.ndarray, mlx: np.ndarray, sr: int, output_path: str
+    orig: np.ndarray,
+    reference: np.ndarray,
+    candidate: np.ndarray,
+    sr: int,
+    output_path: str,
+    reference_label: str,
+    candidate_label: str,
 ):
     """Plot absolute difference of noise-reduction maps (black means perfect match)."""
     fig, ax = plt.subplots(1, 1, figsize=(10, 5))
 
     f, t, spec_orig = compute_stft(orig, sr=sr)
-    _, _, spec_pt = compute_stft(pytorch, sr=sr)
-    _, _, spec_mlx = compute_stft(mlx, sr=sr)
+    _, _, spec_pt = compute_stft(reference, sr=sr)
+    _, _, spec_candidate = compute_stft(candidate, sr=sr)
     spec_db_orig = compute_spectrogram_db(spec_orig)
     spec_db_pt = compute_spectrogram_db(spec_pt)
-    spec_db_mlx = compute_spectrogram_db(spec_mlx)
+    spec_db_candidate = compute_spectrogram_db(spec_candidate)
 
-    min_len = min(spec_db_orig.shape[1], spec_db_pt.shape[1], spec_db_mlx.shape[1])
+    min_len = min(spec_db_orig.shape[1], spec_db_pt.shape[1], spec_db_candidate.shape[1])
     t_plot = t[:min_len]
     reduction_pt = spec_db_orig[:, :min_len] - spec_db_pt[:, :min_len]
-    reduction_mlx = spec_db_orig[:, :min_len] - spec_db_mlx[:, :min_len]
+    reduction_candidate = spec_db_orig[:, :min_len] - spec_db_candidate[:, :min_len]
 
     # Absolute diff: 0 dB -> black, larger differences -> brighter.
-    abs_diff = np.abs(reduction_pt - reduction_mlx)
+    abs_diff = np.abs(reduction_pt - reduction_candidate)
     vmax = np.percentile(abs_diff, 99.5)
     if vmax <= 0:
         vmax = 1.0
@@ -419,7 +464,7 @@ def plot_noise_reduction_absdiff(
     ax.set_title("Noise Reduction Absolute Difference (Black = Match)")
     ax.set_xlabel("Time (s)")
     ax.set_ylabel("Frequency (Hz)")
-    plt.colorbar(im, ax=ax, label="|PyTorch - MLX| dB")
+    plt.colorbar(im, ax=ax, label=f"|{reference_label} - {candidate_label}| dB")
 
     plt.tight_layout()
     plt.savefig(output_path, dpi=150)
@@ -429,11 +474,13 @@ def plot_noise_reduction_absdiff(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Compare PyTorch and MLX DeepFilterNet outputs"
+        description="Compare Reference and Candidate DeepFilterNet outputs"
     )
     parser.add_argument("original", help="Original audio file")
-    parser.add_argument("pytorch", help="PyTorch processed audio file")
-    parser.add_argument("mlx", help="MLX processed audio file")
+    parser.add_argument("reference", help="Reference processed audio file")
+    parser.add_argument("candidate", help="Candidate processed audio file")
+    parser.add_argument("--reference-label", default="Reference", help="Reference label used in reports")
+    parser.add_argument("--candidate-label", default="Candidate", help="Candidate label used in reports")
     parser.add_argument(
         "-o",
         "--output-dir",
@@ -446,24 +493,31 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
 
     print("=" * 60)
-    print("DeepFilterNet Comparison: PyTorch vs MLX")
+    print(f"DeepFilterNet Comparison: {args.reference_label} vs {args.candidate_label}")
     print("=" * 60)
 
     # Load audio
     print("\nLoading audio files...")
     orig = load_audio(args.original)
-    pytorch = load_audio(args.pytorch)
-    mlx = load_audio(args.mlx)
+    reference = load_audio(args.reference)
+    candidate = load_audio(args.candidate)
 
     print(f"Original: {len(orig)/48000:.2f}s")
-    print(f"PyTorch: {len(pytorch)/48000:.2f}s")
-    print(f"MLX:     {len(mlx)/48000:.2f}s")
+    print(f"{args.reference_label}: {len(reference)/48000:.2f}s")
+    print(f"{args.candidate_label}: {len(candidate)/48000:.2f}s")
+
+    # Audio containers and resamplers can differ by one trailing sample. Keep
+    # every metric and plot on the same interval instead of failing in pyplot.
+    common_length = min(len(orig), len(reference), len(candidate))
+    orig = orig[:common_length]
+    reference = reference[:common_length]
+    candidate = candidate[:common_length]
 
     # Compute metrics
     print("\n" + "-" * 40)
     print("Computing Metrics...")
     print("-" * 40)
-    metrics = compute_metrics(orig, pytorch, mlx)
+    metrics = compute_metrics(orig, reference, candidate)
 
     # Print results
     print("\n" + "=" * 40)
@@ -472,17 +526,17 @@ def main():
 
     print("\n1. RMS Energy:")
     print(f"   Original:     {metrics['rms_original']:.6f}")
-    print(f"   PyTorch:      {metrics['rms_pytorch']:.6f}")
-    print(f"   MLX:          {metrics['rms_mlx']:.6f}")
+    print(f"   {args.reference_label}: {metrics['rms_reference']:.6f}")
+    print(f"   {args.candidate_label}: {metrics['rms_candidate']:.6f}")
 
     print("\n2. Noise RMS (Original - Enhanced):")
-    print(f"   PyTorch:      {metrics['noise_rms_pytorch']:.6f}")
-    print(f"   MLX:          {metrics['noise_rms_mlx']:.6f}")
+    print(f"   {args.reference_label}: {metrics['noise_rms_reference']:.6f}")
+    print(f"   {args.candidate_label}: {metrics['noise_rms_candidate']:.6f}")
 
-    print("\n3. PyTorch vs MLX Correlation:")
+    print(f"\n3. {args.reference_label} vs {args.candidate_label} Correlation:")
     print(f"   Correlation:  {metrics['correlation']:.6f}")
 
-    print("\n4. Error Metrics (PyTorch vs MLX):")
+    print(f"\n4. Error Metrics ({args.reference_label} vs {args.candidate_label}):")
     print(f"   MAE:          {metrics['mae']:.6e}")
     print(f"   MSE:          {metrics['mse']:.6e}")
     print(f"   RMSE:         {np.sqrt(metrics['mse']):.6e}")
@@ -515,7 +569,35 @@ def main():
         quality = "NEEDS INVESTIGATION"
 
     print(f"\nCorrelation Quality: {quality}")
-    print(f"The PyTorch and MLX outputs are {100*corr:.2f}% similar.")
+    print(
+        f"The {args.reference_label} and {args.candidate_label} outputs are "
+        f"{100*corr:.2f}% correlated."
+    )
+
+    report = {
+        "reference_label": args.reference_label,
+        "candidate_label": args.candidate_label,
+        "sample_rate_hz": 48000,
+        "samples_compared": common_length,
+        "duration_seconds": common_length / 48000,
+        **{key: float(value) for key, value in metrics.items()},
+        "rmse": float(np.sqrt(metrics["mse"])),
+    }
+    (output_dir / "comparison_metrics.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
+    markdown_rows = "\n".join(
+        f"| {key} | {value:.9g} |"
+        for key, value in report.items()
+        if isinstance(value, (int, float))
+    )
+    (output_dir / "comparison_metrics.md").write_text(
+        f"# {args.reference_label} vs {args.candidate_label}\n\n"
+        f"Compared {common_length:,} samples at 48 kHz.\n\n"
+        "| Metric | Value |\n|---|---:|\n"
+        f"{markdown_rows}\n",
+        encoding="utf-8",
+    )
 
     if metrics["ser_db"] > 30:
         print(
@@ -536,18 +618,56 @@ def main():
     print("-" * 40)
 
     plot_waveform_comparison(
-        orig, pytorch, mlx, 48000, output_dir / "waveform_comparison.png"
+        orig,
+        reference,
+        candidate,
+        48000,
+        output_dir / "waveform_comparison.png",
+        args.reference_label,
+        args.candidate_label,
     )
     plot_spectrogram_comparison(
-        orig, pytorch, mlx, 48000, output_dir / "spectrogram_comparison.png"
+        orig,
+        reference,
+        candidate,
+        48000,
+        output_dir / "spectrogram_comparison.png",
+        args.reference_label,
+        args.candidate_label,
     )
-    plot_rms_comparison(orig, pytorch, mlx, 48000, output_dir / "rms_comparison.png")
-    plot_correlation_scatter(pytorch, mlx, output_dir / "correlation_scatter.png")
+    plot_rms_comparison(
+        orig,
+        reference,
+        candidate,
+        48000,
+        output_dir / "rms_comparison.png",
+        args.reference_label,
+        args.candidate_label,
+    )
+    plot_correlation_scatter(
+        reference,
+        candidate,
+        output_dir / "correlation_scatter.png",
+        args.reference_label,
+        args.candidate_label,
+    )
     plot_noise_reduction_overlay(
-        orig, pytorch, mlx, 48000, output_dir / "noise_reduction_overlay.png"
+        orig,
+        reference,
+        candidate,
+        48000,
+        output_dir / "noise_reduction_overlay.png",
+        args.reference_label,
+        args.candidate_label,
     )
     plot_noise_reduction_absdiff(
-        orig, pytorch, mlx, 48000, output_dir / "noise_reduction_absdiff.png"
+        orig,
+        reference,
+        candidate,
+        48000,
+        output_dir / "noise_reduction_absdiff.png",
+        args.reference_label,
+        args.candidate_label,
     )
 
     print("\n" + "=" * 60)

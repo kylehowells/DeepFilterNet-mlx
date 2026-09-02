@@ -37,9 +37,26 @@ public struct DeepFilterNetConfig: Codable, Sendable {
     public var modelVersion: String = "DeepFilterNet3"
     public var erbWidths: [Int]? = nil
 
+    // DPDFNet extends the DF2 encoder with dual-path recurrent blocks. These
+    // values remain inert for existing DeepFilterNet checkpoints.
+    public var dpdfnetProfile: String? = nil
+    public var dprnnNumBlocks: Int = 0
+    public var dprnnErbBins: Int = 0
+    public var dprnnDfBins: Int = 0
+    public var encoderErbStrides: [Int] = [1, 2, 2, 1]
+    public var decoderErbStrides: [Int] = [1, 2, 2]
+    public var decoderUpsampleType: String = "transpose"
+    public var featureType: String = "erb"
+    public var maskType: String = "erb"
+    public var magnitudeNormInit: [Float]? = nil
+    public var specNormInit: [Float]? = nil
+
     public var freqBins: Int { fftSize / 2 + 1 }
 
     public var modelType: String {
+        if modelVersion.lowercased().hasPrefix("dpdfnet") {
+            return "dpdfnet"
+        }
         switch modelVersion.lowercased() {
         case "deepfilternet":
             return "deepfilternet"
@@ -82,6 +99,17 @@ public struct DeepFilterNetConfig: Codable, Sendable {
         case lsnrMin
         case modelVersion
         case erbWidths
+        case dpdfnetProfile
+        case dprnnNumBlocks
+        case dprnnErbBins
+        case dprnnDfBins
+        case encoderErbStrides
+        case decoderErbStrides
+        case decoderUpsampleType
+        case featureType
+        case maskType
+        case magnitudeNormInit
+        case specNormInit
     }
 
     public init() {}
@@ -120,5 +148,16 @@ public struct DeepFilterNetConfig: Codable, Sendable {
         lsnrMin = try c.decodeIfPresent(Int.self, forKey: .lsnrMin) ?? lsnrMin
         modelVersion = try c.decodeIfPresent(String.self, forKey: .modelVersion) ?? modelVersion
         erbWidths = try c.decodeIfPresent([Int].self, forKey: .erbWidths) ?? erbWidths
+        dpdfnetProfile = try c.decodeIfPresent(String.self, forKey: .dpdfnetProfile) ?? dpdfnetProfile
+        dprnnNumBlocks = try c.decodeIfPresent(Int.self, forKey: .dprnnNumBlocks) ?? dprnnNumBlocks
+        dprnnErbBins = try c.decodeIfPresent(Int.self, forKey: .dprnnErbBins) ?? dprnnErbBins
+        dprnnDfBins = try c.decodeIfPresent(Int.self, forKey: .dprnnDfBins) ?? dprnnDfBins
+        encoderErbStrides = try c.decodeIfPresent([Int].self, forKey: .encoderErbStrides) ?? encoderErbStrides
+        decoderErbStrides = try c.decodeIfPresent([Int].self, forKey: .decoderErbStrides) ?? decoderErbStrides
+        decoderUpsampleType = try c.decodeIfPresent(String.self, forKey: .decoderUpsampleType) ?? decoderUpsampleType
+        featureType = try c.decodeIfPresent(String.self, forKey: .featureType) ?? featureType
+        maskType = try c.decodeIfPresent(String.self, forKey: .maskType) ?? maskType
+        magnitudeNormInit = try c.decodeIfPresent([Float].self, forKey: .magnitudeNormInit)
+        specNormInit = try c.decodeIfPresent([Float].self, forKey: .specNormInit)
     }
 }

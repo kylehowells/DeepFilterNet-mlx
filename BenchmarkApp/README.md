@@ -4,15 +4,15 @@ This small iOS app replays a WAV file on a 10 ms microphone clock and compares
 MLX GPU, Accelerate CPU, hybrid MLX, and Core ML. It measures compute p50/p95/p99,
 callback deadline misses, queueing delay, and capture-to-filtered-output latency.
 
-The model and sample assets are intentionally not committed. Prepare them from
-the existing local caches and generate the project with:
+The model and sample assets are intentionally not committed. The setup script
+downloads the published model automatically; provide a benchmark WAV and
+generate the project with:
 
 ```bash
-./prepare_assets.sh
+./prepare_assets.sh --audio /path/to/input.wav
 ```
 
-Those existing cache and audio locations remain the defaults. Override them on
-another machine when needed:
+Use local model snapshots instead of downloading when needed:
 
 ```bash
 ./prepare_assets.sh \
@@ -40,10 +40,11 @@ Release scheme. It uses the same benchmark code and resources in a native macOS
 app bundle, avoiding SwiftPM command-line tools' inability to locate MLX's Metal
 shader resource bundle.
 
-Core ML is deliberately reported as not live-capable with the currently
-available model: it buffers the recording because that artifact does not expose
-persistent GRU state. Running it independently on each hop resets recurrent
-state and is not an acoustically valid comparison.
+Core ML uses `DeepFilterNet3-Streaming.mlpackage`, a fixed-shape 10 ms graph with
+all three GRU hidden states exposed as inputs and outputs. The app preserves
+those states, causal convolution history, normalization state, spectrum
+lookahead, and STFT overlap state between callbacks. It therefore emits audio
+during capture rather than deferring a whole-sequence prediction to `flush()`.
 
 The measured run uses an eight-hop pre-roll to compile and warm the selected
 backend before the microphone clock starts. This models production use, where

@@ -4,6 +4,13 @@
 
 This report compares four streaming engine implementations for DeepFilterNet real-time speech enhancement on Apple Silicon (M-series Mac).
 
+> Historical comparison: the MLX, CPU, Hybrid, and batch Core ML numbers below
+> were recorded before the stateful Core ML graph existed. The current Core ML
+> streaming result is 1.548 seconds for this 52.127646-second file (33.7x real
+> time), 0.288 ms steady compute per hop, and 0.999993 correlation to PyTorch.
+> See [live-device-benchmark.md](live-device-benchmark.md) and
+> [`outputs/benchmark/coreml_streaming_benchmark.json`](../outputs/benchmark/coreml_streaming_benchmark.json).
+
 For the later wall-clock microphone simulation on both Mac and M1 iPad Pro, see
 [live-device-benchmark.md](live-device-benchmark.md). That device test supersedes
 the real-time engine recommendation in this older throughput-focused report.
@@ -13,12 +20,12 @@ the real-time engine recommendation in this older throughput-focused report.
 | **MLX GPU** | Current MLX implementation with Metal kernel fusion | GPU dispatch per-hop, ~200+ ops/hop |
 | **CPU + Accelerate** | DSP pipeline using Accelerate/vDSP/BLAS | Zero dispatch overhead, direct function calls |
 | **Hybrid (compile + CPU GRU)** | MLX with compile() for conv blocks, GRU gate fusion disabled | Fewer GPU dispatches via graph compilation |
-| **CoreML + ANE** | CoreML model targeting Neural Engine | Single prediction() call, batch mode only |
+| **DeepFilterNet3 Core ML** | Core ML with all compute units enabled | Explicit-state prediction per 10 ms hop |
 
 ## Test Configuration
 
 - **Audio**: `input_extract_short_48k.wav` — 52.1 seconds (2,502,127 samples, 5,212 hops)
-- **Model**: DeepFilterNet3 (iky1e/DeepFilterNet3-MLX for MLX/CPU/Hybrid, aufklarer/DeepFilterNet3-CoreML for CoreML)
+- **Model**: DeepFilterNet3 (`iky1e/DeepFilterNet3-MLX` for MLX/CPU/Hybrid, `iky1e/DeepFilterNet3-Streaming-CoreML` for Core ML)
 - **Sample Rate**: 48,000 Hz
 - **Hop Size**: 480 samples (10ms)
 - **Precision**: FP32 (MLX/CPU/Hybrid), FP16 (CoreML model internals)
@@ -43,9 +50,10 @@ the real-time engine recommendation in this older throughput-focused report.
 | MLX GPU | 0.0 | 2.445 | **1.982** | 10.626 | **4.9x** |
 | CPU + Accelerate | 16 | 7.774 | **8.024** | 41.886 | **1.2x** |
 | Hybrid (compile + CPU GRU) | 16 | 2.425 | **1.978** | 10.589 | **4.9x** |
-| CoreML + ANE* | 316 | — | — | 26.000 | **2.0x** |
+| DeepFilterNet3 Core ML (latest throughput run) | 30 | 0.312 | **0.264** | **1.494** | **34.9x** |
 
-\* CoreML engine uses `aufklarer/DeepFilterNet3-CoreML` model with internal GRU states, supporting batch-mode processing only (not per-hop streaming). All input is buffered and processed in a single prediction() call on flush(). The 26s total is the batch inference time, not a per-hop streaming measurement.
+The current Core ML row uses the published stateful
+`DeepFilterNet3-Streaming.mlpackage` graph.
 
 ### Output Quality
 
@@ -55,8 +63,7 @@ the real-time engine recommendation in this older throughput-focused report.
 | Hybrid vs MLX | 0.000000 | 0.000000 | 1.0000000 |
 | CPU vs MLX | 0.012168 | 0.057427 | 0.9920989 |
 | CPU vs PyTorch | 0.012199 | 0.057612 | 0.9920596 |
-| CoreML vs MLX | 0.032884 | 0.633986 | 0.9354717 |
-| CoreML vs PyTorch | 0.032884 | 0.633931 | 0.9354826 |
+| CoreML streaming vs PyTorch | 0.000337 RMSE | 0.006281 | 0.9999933 |
 
 ### Offline Performance
 
@@ -66,7 +73,7 @@ the real-time engine recommendation in this older throughput-focused report.
 | MLX GPU (Accelerate GRU) | 0.550 | 95x | Metal fused kernels + Accelerate GRU |
 | MLX GPU (GPU-only GRU) | 1.555 | 33.5x | Pre-optimization baseline |
 | Hybrid (GPU-only GRU) | 1.548 | 33.7x | Pre-optimization baseline |
-| CoreML + ANE | 29.4 | 1.8x | Batch-only, FP16 model |
+| Core ML (historical batch conversion) | 29.4 | 1.8x | Superseded; not part of the published runtime |
 
 ### Head-to-Head: DeepFilterNet-mlx vs mlx-audio-swift
 
@@ -124,13 +131,12 @@ The biggest offline optimization was porting the Accelerate-optimized GRU from m
 - Offline is the fastest configuration: 0.467s (112x RT) due to compiled conv graphs + Accelerate GRU
 - Output is bit-identical to MLX GPU (correlation = 1.0000000)
 
-**CoreML + ANE — 26.0s batch, 2.0x RT**
-- Uses `aufklarer/DeepFilterNet3-CoreML` pre-converted model from HuggingFace
-- GRU hidden states are internal to the CoreML model, preventing per-hop streaming
-- Processes entire audio sequence in a single prediction() call
-- FP16 model internals produce lower quality output (0.935 correlation vs MLX)
-- Offline-only: the "streaming" mode buffers all input and processes on flush()
-- Init time of 316ms includes CoreML model compilation on first run
+**DeepFilterNet3 Core ML - 0.264ms/hop, 34.9x RT**
+- Uses a converted fixed-shape one-hop graph with explicit recurrent states
+- Emits enhanced audio throughout capture after the fixed lookahead
+- Matches PyTorch at 0.999993 correlation despite FP16 graph execution
+- Keeps model output tensors alive only for the current autorelease scope and
+  copies strided recurrent outputs into persistent state buffers
 
 ### Offline vs Streaming
 
@@ -138,7 +144,7 @@ The offline path processes all frames in a single batch with Accelerate-optimize
 - **Offline (Hybrid + Accelerate GRU)**: 0.467s for 52.1s audio = **112x RT** (fastest)
 - **Offline (MLX + Accelerate GRU)**: 0.550s for 52.1s audio = **95x RT**
 - **Streaming (MLX)**: 18.4s for 52.1s audio = **2.8x RT**
-- **CoreML batch**: 29.4s for 52.1s audio = **1.8x RT**
+- **CoreML historical batch conversion**: 29.4s for 52.1s audio = **1.8x RT**
 
 The **~56x performance gap** between offline and streaming is due to: (1) batch GPU operations vs per-hop dispatch overhead, (2) Accelerate GRU eliminating sequential GPU dispatches in offline mode, (3) compiled graph fusion reducing conv dispatch count.
 
@@ -150,9 +156,8 @@ The **~56x performance gap** between offline and streaming is due to: (1) batch 
 |----------|-------------------|--------|
 | **Offline batch processing** | Hybrid | Fastest: 0.467s (112x RT) with compiled graphs + Accelerate GRU |
 | **Library/Framework** | MLX GPU (throughput) | Production-ready, well-tested, 0.550s (95x RT) offline |
-| **Real-time streaming** | MLX GPU / Hybrid | 4.9x RT with ~2ms/hop steady-state latency |
-| **Lowest measured live latency** | MLX GPU | Best production result in the Mac and iPad wall-clock test |
-| **ANE/power-constrained** | None currently | Available Core ML artifact is batch-only and cannot feed live dictation |
+| **Real-time streaming on current Mac** | Core ML | 0.288ms/hop throughput measurement; 5.622ms live p99 |
+| **Existing M1 iPad result** | MLX GPU | Core ML must be rerun on that device |
 
 ### Key Takeaways
 
@@ -162,9 +167,9 @@ The **~56x performance gap** between offline and streaming is due to: (1) batch 
 
 3. **The Hybrid approach is the fastest for offline**. With Accelerate GRU enabled, the Hybrid configuration (compiled conv graphs + Accelerate GRU) achieves 0.467s (112x RT), beating MLX GPU's 0.550s (95x RT). The compiled graphs reduce conv dispatch overhead that the throughput config's Metal fused GRU gates don't address. Output is bit-identical to MLX GPU.
 
-4. **CoreML/ANE is batch-only and unsuitable for live dictation**. The pre-converted CoreML model has internal GRU states that prevent valid per-hop streaming. Its energy use was not measured, so no power advantage is claimed here.
+4. **Core ML now has a valid live path**. The converted model exposes all recurrent state and the Swift engine owns the remaining temporal DSP state. Execution-unit assignment and energy use still require an Instruments trace.
 
-5. **CoreML quality is lower due to FP16**. The CoreML model uses FP16 internally, resulting in 0.935 correlation (vs 0.999+ for MLX and 0.992 for CPU). The RMS ratio of 0.904 indicates the CoreML output is ~10% quieter than MLX.
+5. **FP16 Core ML preserves output quality in the stateful graph**. Correlation is 0.999993, RMS ratio is 1.000380, and SER is 48.65 dB against PyTorch.
 
 6. **Offline mode is excellent with Accelerate GRU**. At 112x RT (was 33.5x before optimization), the Hybrid configuration with Accelerate-optimized GRU eliminates sequential GPU dispatches and compiles conv graphs. This matches or exceeds mlx-audio-swift performance.
 
@@ -177,7 +182,7 @@ The **~56x performance gap** between offline and streaming is due to: (1) batch 
 | MLX GPU | Complete | Complete | Yes | 0.9999984 | Production-ready baseline |
 | CPU + Accelerate | Complete | N/A | Yes | 0.992 | Full reimplementation, naive loops |
 | Hybrid | Complete | Complete | Yes | 1.0000000 | Delegates to MLX streamer with compile() |
-| CoreML + ANE | Batch only | Complete | Yes | 0.935 | Uses aufklarer/DeepFilterNet3-CoreML (FP16) |
+| DeepFilterNet3 Core ML | Complete | Complete | Yes | 0.999993 | Explicit-state one-hop FP16 graph; separate legacy batch graph |
 
 ## Reproducing Results
 
@@ -185,9 +190,9 @@ The **~56x performance gap** between offline and streaming is due to: (1) batch 
 # Build the benchmark tool
 swift build -c release --product deepfilternet-benchmark
 
-# Download the CoreML model (required for CoreML benchmarks)
-huggingface-cli download aufklarer/DeepFilterNet3-CoreML \
-  --local-dir ~/.cache/deepfilternet/DeepFilterNet3-CoreML
+# Download the stateful Core ML model (automatic when omitted by the public API)
+hf download iky1e/DeepFilterNet3-Streaming-CoreML \
+  --local-dir /path/to/DeepFilterNet3-Streaming-CoreML
 
 # Run full benchmark (all 4 engines)
 .build/arm64-apple-macosx/release/deepfilternet-benchmark /path/to/test.wav \
@@ -198,7 +203,7 @@ huggingface-cli download aufklarer/DeepFilterNet3-CoreML \
   --output-dir benchmark_results
 
 # Generate graphs
-python3 Scripts/generate_benchmark_graphs.py benchmark_results/benchmark_<timestamp>.json
+python3 Scripts/Visualization/generate_benchmark_graphs.py benchmark_results/benchmark_<timestamp>.json
 
 # Run specific engines only
 .build/arm64-apple-macosx/release/deepfilternet-benchmark /path/to/test.wav \
@@ -208,7 +213,7 @@ python3 Scripts/generate_benchmark_graphs.py benchmark_results/benchmark_<timest
 
 ## Graphs
 
-*(Generated by `Scripts/generate_benchmark_graphs.py`)*
+*(Generated by `Scripts/Visualization/generate_benchmark_graphs.py`)*
 
 - `streaming_total_time.png` — Total streaming processing time per engine
 - `per_hop_latency.png` — Startup vs steady-state per-hop latency

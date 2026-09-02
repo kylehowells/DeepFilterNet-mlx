@@ -75,11 +75,15 @@ final class DeepFilterNetStreamRecurrentState {
     var encEmb: [MLXArray]?
     var erbDec: [MLXArray]?
     var dfDec: [MLXArray]?
+    var dprnnErbInter: [MLXArray]?
+    var dprnnDfInter: [MLXArray]?
 
     @inline(__always)
     func reset() {
         encEmb = nil
         erbDec = nil
         dfDec = nil
+        dprnnErbInter = nil
+        dprnnDfInter = nil
     }
 }

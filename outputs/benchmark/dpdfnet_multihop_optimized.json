@@ -1,0 +1,128 @@
+{
+  "input_duration_seconds": 10.0,
+  "runs_per_batch_size": 3,
+  "models": {
+    "DPDFNet-4": {
+      "source": "/tmp/dfn-batch-d4/benchmark_2026-09-01_23-38-23.json",
+      "results": [
+        {
+          "audio_length_seconds": 10,
+          "batch_size": 1,
+          "catch_up_batching_supported": true,
+          "engine": "dpdfnet_mlx",
+          "engine_display": "DPDFNet MLX",
+          "init_time_seconds": 0.0489649772644043,
+          "realtime_factor": 2.003411379831972,
+          "startup_per_hop_ms": 12.945473194122314,
+          "startup_time_seconds": 0.02589094638824463,
+          "steady_state_per_hop_ms": 4.957079887390137,
+          "total_hops": 996,
+          "total_streaming_time_seconds": 4.991486072540283
+        },
+        {
+          "audio_length_seconds": 10,
+          "batch_size": 2,
+          "catch_up_batching_supported": true,
+          "engine": "dpdfnet_mlx",
+          "engine_display": "DPDFNet MLX",
+          "init_time_seconds": 0.018281102180480957,
+          "realtime_factor": 2.373542409494387,
+          "startup_per_hop_ms": 7.563978433609009,
+          "startup_time_seconds": 0.030255913734436035,
+          "steady_state_per_hop_ms": 4.173517227172852,
+          "total_hops": 997,
+          "total_streaming_time_seconds": 4.213111996650696
+        },
+        {
+          "audio_length_seconds": 10,
+          "batch_size": 4,
+          "catch_up_batching_supported": true,
+          "engine": "dpdfnet_mlx",
+          "engine_display": "DPDFNet MLX",
+          "init_time_seconds": 0.017220020294189453,
+          "realtime_factor": 2.4571195899286136,
+          "startup_per_hop_ms": 5.822494626045227,
+          "startup_time_seconds": 0.046579957008361816,
+          "steady_state_per_hop_ms": 4.043489694595337,
+          "total_hops": 997,
+          "total_streaming_time_seconds": 4.069805979728699
+        },
+        {
+          "audio_length_seconds": 10,
+          "batch_size": 8,
+          "catch_up_batching_supported": true,
+          "engine": "dpdfnet_mlx",
+          "engine_display": "DPDFNet MLX",
+          "init_time_seconds": 0.019330978393554688,
+          "realtime_factor": 2.4780574288655868,
+          "startup_per_hop_ms": 3.9834976196289062,
+          "startup_time_seconds": 0.0637359619140625,
+          "steady_state_per_hop_ms": 4.000499844551086,
+          "total_hops": 1001,
+          "total_streaming_time_seconds": 4.03541898727417
+        }
+      ]
+    },
+    "DPDFNet-8 48 kHz HR": {
+      "source": "/tmp/dfn-batch-hr/benchmark_2026-09-01_23-39-15.json",
+      "results": [
+        {
+          "audio_length_seconds": 10,
+          "batch_size": 1,
+          "catch_up_batching_supported": true,
+          "engine": "dpdfnet_mlx",
+          "engine_display": "DPDFNet MLX",
+          "init_time_seconds": 0.3079700469970703,
+          "realtime_factor": 1.263399947196481,
+          "startup_per_hop_ms": 22.657454013824463,
+          "startup_time_seconds": 0.045314908027648926,
+          "steady_state_per_hop_ms": 7.843971252441406,
+          "total_hops": 996,
+          "total_streaming_time_seconds": 7.915149927139282
+        },
+        {
+          "audio_length_seconds": 10,
+          "batch_size": 2,
+          "catch_up_batching_supported": true,
+          "engine": "dpdfnet_mlx",
+          "engine_display": "DPDFNet MLX",
+          "init_time_seconds": 0.03732407093048096,
+          "realtime_factor": 1.3358393740597012,
+          "startup_per_hop_ms": 14.066755771636963,
+          "startup_time_seconds": 0.05626702308654785,
+          "steady_state_per_hop_ms": 7.376968860626221,
+          "total_hops": 997,
+          "total_streaming_time_seconds": 7.4859299659729
+        },
+        {
+          "audio_length_seconds": 10,
+          "batch_size": 4,
+          "catch_up_batching_supported": true,
+          "engine": "dpdfnet_mlx",
+          "engine_display": "DPDFNet MLX",
+          "init_time_seconds": 0.034422993659973145,
+          "realtime_factor": 1.4482683096541304,
+          "startup_per_hop_ms": 9.691134095191956,
+          "startup_time_seconds": 0.07752907276153564,
+          "steady_state_per_hop_ms": 6.6789984703063965,
+          "total_hops": 997,
+          "total_streaming_time_seconds": 6.904797911643982
+        },
+        {
+          "audio_length_seconds": 10,
+          "batch_size": 8,
+          "catch_up_batching_supported": true,
+          "engine": "dpdfnet_mlx",
+          "engine_display": "DPDFNet MLX",
+          "init_time_seconds": 0.03542494773864746,
+          "realtime_factor": 1.4626240422516368,
+          "startup_per_hop_ms": 6.763748824596405,
+          "startup_time_seconds": 0.10821998119354248,
+          "steady_state_per_hop_ms": 6.732746958732605,
+          "total_hops": 1001,
+          "total_streaming_time_seconds": 6.837026953697205
+        }
+      ]
+    }
+  }
+}

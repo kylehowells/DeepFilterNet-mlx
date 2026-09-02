@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Foundation
 import MLX
@@ -23,29 +24,84 @@ public enum AudioIOError: Error, LocalizedError {
 }
 
 public enum AudioIO {
+    /// Loads audio as mono float samples, averaging all source channels.
+    ///
+    /// When `targetSampleRate` is supplied, AVFoundation resamples the downmixed
+    /// signal before the result is returned.
     public static func loadMono(url: URL, targetSampleRate: Int? = nil) throws -> (Int, MLXArray) {
+        let (sampleRate, samples) = try loadMonoSamples(
+            url: url,
+            targetSampleRate: targetSampleRate
+        )
+        return (sampleRate, MLXArray(samples))
+    }
+
+    /// Array-backed implementation kept separate so audio decoding/downmixing
+    /// can be tested without initializing an MLX device.
+    static func loadMonoSamples(
+        url: URL,
+        targetSampleRate: Int? = nil
+    ) throws -> (Int, [Float]) {
         let file = try AVAudioFile(forReading: url)
         let format = file.processingFormat
-        let frameCount = AVAudioFrameCount(file.length)
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
-            throw AudioIOError.cannotCreateBuffer
+        var samples = [Float]()
+        samples.reserveCapacity(Int(file.length))
+        let blockSize: AVAudioFrameCount = 65_536
+        let channelCount = Int(format.channelCount)
+        while file.framePosition < file.length {
+            let remaining = file.length - file.framePosition
+            let requested = AVAudioFrameCount(min(Int64(blockSize), remaining))
+            guard let buffer = AVAudioPCMBuffer(
+                pcmFormat: format,
+                frameCapacity: requested
+            ) else {
+                throw AudioIOError.cannotCreateBuffer
+            }
+            try file.read(into: buffer, frameCount: requested)
+            guard buffer.frameLength > 0 else { break }
+            guard let channels = buffer.floatChannelData else {
+                throw AudioIOError.cannotReadChannelData
+            }
+            let frameCount = Int(buffer.frameLength)
+            if channelCount == 1 {
+                samples.append(contentsOf: UnsafeBufferPointer(
+                    start: channels[0],
+                    count: frameCount
+                ))
+            } else {
+                samples.append(contentsOf: averageChannels(
+                    channels,
+                    channelCount: channelCount,
+                    frameCount: frameCount
+                ))
+            }
         }
-        try file.read(into: buffer)
-
-        guard let channels = buffer.floatChannelData else {
-            throw AudioIOError.cannotReadChannelData
-        }
-
-        let samples = Array(
-            UnsafeBufferPointer(start: channels[0], count: Int(buffer.frameLength))
-        )
         let sr = Int(format.sampleRate)
 
         if let targetSampleRate, targetSampleRate > 0, targetSampleRate != sr {
             let resampled = try resample(samples, from: sr, to: targetSampleRate)
-            return (targetSampleRate, MLXArray(resampled))
+            return (targetSampleRate, resampled)
         }
-        return (sr, MLXArray(samples))
+        return (sr, samples)
+    }
+
+    static func averageChannels(
+        _ channels: UnsafePointer<UnsafeMutablePointer<Float>>,
+        channelCount: Int,
+        frameCount: Int
+    ) -> [Float] {
+        var mono = [Float](repeating: 0, count: frameCount)
+        for channelIndex in 0..<channelCount {
+            vDSP_vadd(
+                mono, 1,
+                channels[channelIndex], 1,
+                &mono, 1,
+                vDSP_Length(frameCount)
+            )
+        }
+        var scale = 1 / Float(channelCount)
+        vDSP_vsmul(mono, 1, &scale, &mono, 1, vDSP_Length(frameCount))
+        return mono
     }
 
     public static func saveMonoWav(samples: MLXArray, sampleRate: Double, url: URL) throws {

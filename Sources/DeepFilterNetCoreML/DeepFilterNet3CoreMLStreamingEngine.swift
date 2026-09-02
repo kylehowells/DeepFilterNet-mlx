@@ -4,22 +4,26 @@ import DeepFilterNetMLX
 import Foundation
 import MLX
 
+private struct CoreMLSpectrumFrame {
+    var real: [Float]
+    var imag: [Float]
+}
+
 // MARK: - CoreML Streaming Engine
 
-/// CoreML + ANE streaming engine using the real DeepFilterNet3 CoreML model
-/// from HuggingFace (`aufklarer/DeepFilterNet3-CoreML`).
+/// Core ML engine for the stateful DeepFilterNet3 per-hop graph.
 ///
-/// The CoreML model processes the full sequence at once (internal GRU states
-/// prevent per-hop streaming). Streaming is faked: `processHop` buffers all
-/// frames and only produces output on `flush()`. Offline processing via
-/// `enhanceOffline` is the natural mode.
-public final class CoreMLStreamingEngine: StreamingEngine {
-    public let engineType: StreamingEngineType = .coreML
+/// The streaming graph exposes every GRU hidden state as an input and output.
+/// Swift owns the temporal convolution buffers, spectrum history, lookahead,
+/// and overlap-add state, so each prediction is one real 10 ms transition.
+public final class CoreMLStreamingEngine {
+    /// Whether the engine can enhance a complete signal through ``enhanceOffline(_:model:)``.
     public var supportsOffline: Bool { true }
 
     // MARK: - CoreML model
 
-    private var coreMLModel: MLModel?
+    private var batchCoreMLModel: MLModel?
+    private var streamingCoreMLModel: MLModel?
 
     // MARK: - Config constants
 
@@ -32,6 +36,7 @@ public final class CoreMLStreamingEngine: StreamingEngine {
     private var dfLookahead = 2
     private var convLookahead = 2
     private var normAlpha: Float = 0
+    private var wnorm: Float = 1
 
     // MARK: - DSP state
 
@@ -53,17 +58,49 @@ public final class CoreMLStreamingEngine: StreamingEngine {
     private var fftForwardSetup: OpaquePointer?
     private var fftInverseSetup: OpaquePointer?
 
-    // MARK: - Streaming buffer
+    // MARK: - Streaming state
 
-    /// Accumulated input audio for deferred processing
-    private var inputBuffer = [Float]()
+    private let historyFrames = 10
+    private var erbFeatureHistory = [Float]()
+    private var specFeatureRealHistory = [Float]()
+    private var specFeatureImagHistory = [Float]()
+    private var spectrumQueue = [CoreMLSpectrumFrame]()
+    private var spectrumPast = [CoreMLSpectrumFrame]()
+    private var hEnc: MLMultiArray?
+    private var hErb: MLMultiArray?
+    private var hDf: MLMultiArray?
+    private var streamingFrameCount = 0
+    private var streamingInputSamples = 0
+    private var streamingOutputSamples = 0
+    private var delaySamplesToDrop = 0
 
-    public init() {}
+    private let modelDirectory: URL
+    /// Core ML compute units selected when the model was loaded.
+    public let computeUnits: DeepFilterNetCoreMLComputeUnits
+
+    /// Creates a stateful DeepFilterNet3 Core ML runtime.
+    ///
+    /// - Parameters:
+    ///   - modelDirectory: Directory containing `DeepFilterNet3-Streaming.mlpackage`
+    ///     (or `.mlmodelc`) and `auxiliary.npz`.
+    ///   - computeUnits: Core ML execution units. `.all` lets Core ML choose the
+    ///     fastest available combination, including the Neural Engine.
+    public init(
+        modelDirectory: URL,
+        computeUnits: DeepFilterNetCoreMLComputeUnits = .all
+    ) {
+        self.modelDirectory = modelDirectory.standardizedFileURL
+        self.computeUnits = computeUnits
+    }
 
     // MARK: - Prepare
 
+    /// Loads the Core ML graph, creates DSP state, and returns initialization time in seconds.
     public func prepare(model: DeepFilterNetModel) throws -> Double {
         let t0 = CFAbsoluteTimeGetCurrent()
+        guard model.modelVersion == "DeepFilterNet3" else {
+            throw CoreMLEngineError.unsupportedModel(model.modelVersion)
+        }
 
         // Copy config
         fftSize = model.config.fftSize
@@ -75,6 +112,7 @@ public final class CoreMLStreamingEngine: StreamingEngine {
         dfLookahead = model.config.dfLookahead
         convLookahead = model.config.convLookahead
         normAlpha = model.normAlphaValue
+        wnorm = model.wnorm
 
         // Setup FFT (complex-to-complex via vDSP_DFT_zop)
         guard let fwd = vDSP_DFT_zop_CreateSetup(nil, vDSP_Length(fftSize), .FORWARD) else {
@@ -98,8 +136,12 @@ public final class CoreMLStreamingEngine: StreamingEngine {
         // Initialize normalization states
         initializeNormStates()
 
-        // Try to load the CoreML model
-        try loadCoreMLModel()
+        // Load only the per-hop artifact so an optional whole-sequence model
+        // cannot add startup cost or ANE compiler noise to a live stream.
+        try loadCoreMLModels()
+        guard streamingCoreMLModel != nil else {
+            throw CoreMLEngineError.streamingModelNotLoaded
+        }
 
         // Initialize streaming state
         resetState()
@@ -109,104 +151,49 @@ public final class CoreMLStreamingEngine: StreamingEngine {
 
     // MARK: - CoreML Model Loading
 
-    private static let coreMLRepoID = "aufklarer/DeepFilterNet3-CoreML"
-
-    private func loadCoreMLModel() throws {
-        if let bundledModel = Bundle.main.url(forResource: "DeepFilterNet3", withExtension: "mlmodelc") {
-            print("  [CoreML] Loading bundled compiled model from: \(bundledModel.path)")
-            let config = MLModelConfiguration()
-            config.computeUnits = .all
-            coreMLModel = try MLModel(contentsOf: bundledModel, configuration: config)
-            if let auxiliaryDirectory = Bundle.main.url(forResource: "CoreMLAuxiliary", withExtension: nil) {
-                loadAuxiliaryData(from: auxiliaryDirectory)
-            }
-            return
-        }
-
-        let cacheDir = getCacheDirectory()
-
-        let mlmodelcPath = cacheDir.appendingPathComponent("DeepFilterNet3.mlmodelc")
-        let mlpackagePath = cacheDir.appendingPathComponent("DeepFilterNet3.mlpackage")
-
-        if FileManager.default.fileExists(atPath: mlmodelcPath.path) {
-            // Use pre-compiled model
-            print("  [CoreML] Loading compiled model from: \(mlmodelcPath.path)")
-            let config = MLModelConfiguration()
-            config.computeUnits = .all
-            coreMLModel = try MLModel(contentsOf: mlmodelcPath, configuration: config)
-            loadAuxiliaryData(from: cacheDir)
-            return
-        }
-
-        if FileManager.default.fileExists(atPath: mlpackagePath.path) {
-            // Compile .mlpackage → .mlmodelc
-            print("  [CoreML] Compiling model from: \(mlpackagePath.path)")
-            let compiledURL = try MLModel.compileModel(at: mlpackagePath)
-
-            // Copy compiled model to cache for future use
-            let destURL = mlmodelcPath
-            if !FileManager.default.fileExists(atPath: destURL.path) {
-                try? FileManager.default.copyItem(at: compiledURL, to: destURL)
-            }
-
-            let config = MLModelConfiguration()
-            config.computeUnits = .all
-            coreMLModel = try MLModel(contentsOf: compiledURL, configuration: config)
-            loadAuxiliaryData(from: cacheDir)
-            return
-        }
-
-        // Model not found
-        coreMLModel = nil
-        print("  [CoreML] WARNING: No CoreML model found at: \(cacheDir.path)")
-        print("  [CoreML] Download with: huggingface-cli download \(Self.coreMLRepoID)")
-        print("  [CoreML] Expected files: DeepFilterNet3.mlpackage/, auxiliary.npz")
-        print("  [CoreML] Will use passthrough (no enhancement) for benchmarking.")
+    private func loadCoreMLModels() throws {
+        let configuration = MLModelConfiguration()
+        configuration.computeUnits = computeUnits.coreMLValue
+        streamingCoreMLModel = try loadModel(
+            named: "DeepFilterNet3-Streaming",
+            from: modelDirectory,
+            configuration: configuration
+        )
+        loadAuxiliaryData(from: modelDirectory)
     }
 
-    private func getCacheDirectory() -> URL {
-        let customCache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("DeepFilterNet3-CoreML")
-
-#if os(macOS)
-        // Check several locations in priority order:
-        // 1. HuggingFace cache (standard location)
-        let hfCache = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".cache")
-            .appendingPathComponent("huggingface")
-            .appendingPathComponent("hub")
-            .appendingPathComponent("models--aufklarer--DeepFilterNet3-CoreML")
-            .appendingPathComponent("snapshots")
-
-        if let snapshots = try? FileManager.default.contentsOfDirectory(
-            at: hfCache, includingPropertiesForKeys: nil
-        ), let first = snapshots.first {
-            return first
-        }
-
-        // 2. Custom cache directory
-        if FileManager.default.fileExists(atPath: customCache.path) {
-            return customCache
-        }
-
-        // 3. ~/.cache/deepfilternet/DeepFilterNet3-CoreML/
-        let deepfilterCache = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".cache")
-            .appendingPathComponent("deepfilternet")
-            .appendingPathComponent("DeepFilterNet3-CoreML")
-
-        if FileManager.default.fileExists(atPath: deepfilterCache.path) {
-            return deepfilterCache
-        }
-#endif
-
-        // Return the custom cache path (will be created on download)
-        return customCache
+    private func loadBatchCoreMLModelIfNeeded() throws {
+        guard batchCoreMLModel == nil else { return }
+        let configuration = MLModelConfiguration()
+        configuration.computeUnits = computeUnits.coreMLValue
+        batchCoreMLModel = try loadModel(
+            named: "DeepFilterNet3", from: modelDirectory, configuration: configuration
+        )
+        if batchCoreMLModel != nil { return }
+        throw CoreMLEngineError.modelNotLoaded
     }
 
-    /// Load auxiliary data (normalization states) from auxiliary.npz if present.
-    /// The ERB filterbank and window are already loaded from the MLX model,
-    /// but the npz may contain better initial normalization states.
+    private func loadModel(
+        named name: String,
+        from directory: URL,
+        configuration: MLModelConfiguration
+    ) throws -> MLModel? {
+        let compiled = directory.appendingPathComponent("\(name).mlmodelc")
+        if FileManager.default.fileExists(atPath: compiled.path) {
+            print("  [CoreML] Loading \(compiled.path)")
+            return try MLModel(contentsOf: compiled, configuration: configuration)
+        }
+        let package = directory.appendingPathComponent("\(name).mlpackage")
+        if FileManager.default.fileExists(atPath: package.path) {
+            print("  [CoreML] Compiling \(package.path)")
+            let compiledURL = try MLModel.compileModel(at: package)
+            return try MLModel(contentsOf: compiledURL, configuration: configuration)
+        }
+        return nil
+    }
+
+    /// Load normalization state from the same conversion bundle as the graph.
+    /// Filterbanks stay coupled to the MLX model weights loaded by the runtime.
     private func loadAuxiliaryData(from directory: URL) {
         let auxURL = directory.appendingPathComponent("auxiliary.npz")
         guard FileManager.default.fileExists(atPath: auxURL.path) else { return }
@@ -222,15 +209,6 @@ public final class CoreMLStreamingEngine: StreamingEngine {
                 unitNormState = us
                 unitNormStateInit = us
                 print("  [CoreML] Loaded unit_norm_state from auxiliary.npz")
-            }
-            // Optionally override ERB filterbank from npz
-            if let fb = arrays["erb_fb"], fb.count == freqBins * nbErb {
-                erbFB = fb
-                print("  [CoreML] Loaded erb_fb from auxiliary.npz")
-            }
-            if let ifb = arrays["erb_inv_fb"], ifb.count == nbErb * freqBins {
-                erbInvFB = ifb
-                print("  [CoreML] Loaded erb_inv_fb from auxiliary.npz")
             }
         } catch {
             print("  [CoreML] Warning: Failed to load auxiliary.npz: \(error)")
@@ -258,45 +236,334 @@ public final class CoreMLStreamingEngine: StreamingEngine {
         synthesisMem = [Float](repeating: 0, count: overlapSize)
         meanNormState = meanNormStateInit
         unitNormState = unitNormStateInit
-        inputBuffer.removeAll()
+        erbFeatureHistory = [Float](repeating: 0, count: historyFrames * nbErb)
+        specFeatureRealHistory = [Float](repeating: 0, count: historyFrames * nbDf)
+        specFeatureImagHistory = [Float](repeating: 0, count: historyFrames * nbDf)
+        spectrumQueue.removeAll(keepingCapacity: true)
+        spectrumPast.removeAll(keepingCapacity: true)
+        hEnc = makeFloat16Array(shape: [1, 1, 256])
+        hErb = makeFloat16Array(shape: [2, 1, 256])
+        hDf = makeFloat16Array(shape: [2, 1, 256])
+        streamingFrameCount = 0
+        streamingInputSamples = 0
+        streamingOutputSamples = 0
+        delaySamplesToDrop = overlapSize
     }
 
+    /// Clears recurrent, normalization, lookahead, and overlap-add state.
     public func reset() {
         resetState()
     }
 
-    // MARK: - Streaming (Deferred)
+    // MARK: - Streaming
 
+    /// Processes exactly one 480-sample, 48 kHz mono hop.
+    ///
+    /// Initial calls can return no samples while fixed model lookahead fills.
     public func processHop(_ samples: [Float]) throws -> [Float] {
-        // Buffer all input audio. The CoreML model processes the entire
-        // sequence at once, so we defer actual processing to flush().
-        inputBuffer.append(contentsOf: samples)
-        return []
+        guard samples.count == hopSize else {
+            throw CoreMLEngineError.invalidHopSize(expected: hopSize, actual: samples.count)
+        }
+        streamingInputSamples += samples.count
+        let output = try autoreleasepool {
+            try processStreamingHop(samples)
+        }
+        streamingOutputSamples += output.count
+        return output
     }
 
+    /// Returns delayed output at the end of a stream.
     public func flush() throws -> [Float] {
-        guard !inputBuffer.isEmpty else { return [] }
-        guard coreMLModel != nil else {
-            // No model: return silence
-            let result = [Float](repeating: 0, count: inputBuffer.count)
-            inputBuffer.removeAll()
-            return result
+        guard streamingInputSamples > 0 else { return [] }
+        var tail = [Float]()
+        let zeroHop = [Float](repeating: 0, count: hopSize)
+        for _ in 0..<(convLookahead + 1) {
+            let output = try autoreleasepool {
+                try processStreamingHop(zeroHop)
+            }
+            tail.append(contentsOf: output)
+        }
+        let remaining = max(0, streamingInputSamples - streamingOutputSamples)
+        if tail.count > remaining {
+            tail.removeLast(tail.count - remaining)
+        }
+        streamingOutputSamples += tail.count
+        return tail
+    }
+
+    private func processStreamingHop(_ samples: [Float]) throws -> [Float] {
+        guard let streamingCoreMLModel else {
+            throw CoreMLEngineError.streamingModelNotLoaded
         }
 
-        let audio = inputBuffer
-        inputBuffer.removeAll()
+        let (real, imag) = stftForward(audio: samples)
+        guard real.count == freqBins, imag.count == freqBins else { return [] }
 
-        return try processFullAudio(audio)
+        var erb = computeERBFeatures(real: real, imag: imag, numFrames: 1)
+        applyMeanNormalization(&erb, numFrames: 1)
+
+        var featReal = Array(real.prefix(nbDf))
+        var featImag = Array(imag.prefix(nbDf))
+        applyUnitNormalization(real: &featReal, imag: &featImag, numFrames: 1)
+        appendFrame(erb, to: &erbFeatureHistory, width: nbErb)
+        appendFrame(featReal, to: &specFeatureRealHistory, width: nbDf)
+        appendFrame(featImag, to: &specFeatureImagHistory, width: nbDf)
+
+        spectrumQueue.append(CoreMLSpectrumFrame(real: real, imag: imag))
+        streamingFrameCount += 1
+        guard streamingFrameCount > convLookahead else { return [] }
+
+        guard let hEnc, let hErb, let hDf else {
+            throw CoreMLEngineError.streamingStateMissing
+        }
+        let erbInput = try makeFloat16Array(
+            shape: [1, 1, historyFrames, nbErb], values: erbFeatureHistory
+        )
+        let specInput = try makeFloat16Array(
+            shape: [1, 2, historyFrames, nbDf],
+            values: specFeatureRealHistory + specFeatureImagHistory
+        )
+        let provider = try MLDictionaryFeatureProvider(dictionary: [
+            "feat_erb_buf": MLFeatureValue(multiArray: erbInput),
+            "feat_spec_buf": MLFeatureValue(multiArray: specInput),
+            "h_enc_in": MLFeatureValue(multiArray: hEnc),
+            "h_erb_in": MLFeatureValue(multiArray: hErb),
+            "h_df_in": MLFeatureValue(multiArray: hDf),
+        ])
+        let prediction = try streamingCoreMLModel.prediction(from: provider)
+        guard
+            let maskArray = prediction.featureValue(for: "erb_mask")?.multiArrayValue,
+            let coefsArray = prediction.featureValue(for: "df_coefs")?.multiArrayValue,
+            let hEncOut = prediction.featureValue(for: "h_enc_out")?.multiArrayValue,
+            let hErbOut = prediction.featureValue(for: "h_erb_out")?.multiArrayValue,
+            let hDfOut = prediction.featureValue(for: "h_df_out")?.multiArrayValue
+        else {
+            throw CoreMLEngineError.streamingPredictionOutputMissing
+        }
+        copyMultiArray(hEncOut, to: hEnc)
+        copyMultiArray(hErbOut, to: hErb)
+        copyMultiArray(hDfOut, to: hDf)
+
+        var erbMask = [Float](repeating: 0, count: nbErb)
+        extractMLMultiArrayFlat(maskArray, into: &erbMask, count: nbErb)
+        var coefs = [Float](repeating: 0, count: dfOrder * nbDf * 2)
+        extractMLMultiArrayFlat(coefsArray, into: &coefs, count: coefs.count)
+
+        let target = spectrumQueue.removeFirst()
+        var enhancedReal = target.real
+        var enhancedImag = target.imag
+        applyERBMask(
+            specReal: &enhancedReal,
+            specImag: &enhancedImag,
+            erbMask: erbMask,
+            numFrames: 1
+        )
+        let low = applyStreamingDeepFilter(target: target, coefs: coefs)
+        enhancedReal.replaceSubrange(0..<nbDf, with: low.real)
+        enhancedImag.replaceSubrange(0..<nbDf, with: low.imag)
+
+        spectrumPast.append(target)
+        let leftContext = dfOrder - dfLookahead - 1
+        if spectrumPast.count > leftContext {
+            spectrumPast.removeFirst(spectrumPast.count - leftContext)
+        }
+
+        var output = stftInverse(real: enhancedReal, imag: enhancedImag, numFrames: 1)
+        if delaySamplesToDrop > 0, !output.isEmpty {
+            let drop = min(delaySamplesToDrop, output.count)
+            output.removeFirst(drop)
+            delaySamplesToDrop -= drop
+        }
+        return output
+    }
+
+    private func applyStreamingDeepFilter(
+        target: CoreMLSpectrumFrame,
+        coefs: [Float]
+    ) -> (real: [Float], imag: [Float]) {
+        let leftContext = dfOrder - dfLookahead - 1
+        let zero = CoreMLSpectrumFrame(
+            real: [Float](repeating: 0, count: freqBins),
+            imag: [Float](repeating: 0, count: freqBins)
+        )
+        var window = [CoreMLSpectrumFrame]()
+        if spectrumPast.count < leftContext {
+            window.append(contentsOf: repeatElement(zero, count: leftContext - spectrumPast.count))
+        }
+        window.append(contentsOf: spectrumPast.suffix(leftContext))
+        window.append(target)
+        window.append(contentsOf: spectrumQueue.prefix(dfLookahead))
+        if window.count < dfOrder {
+            window.append(contentsOf: repeatElement(zero, count: dfOrder - window.count))
+        }
+
+        var outReal = [Float](repeating: 0, count: nbDf)
+        var outImag = [Float](repeating: 0, count: nbDf)
+        for f in 0..<nbDf {
+            var sumReal: Float = 0
+            var sumImag: Float = 0
+            for order in 0..<dfOrder {
+                let coefficient = (order * nbDf + f) * 2
+                let cr = coefs[coefficient]
+                let ci = coefs[coefficient + 1]
+                let sr = window[order].real[f]
+                let si = window[order].imag[f]
+                sumReal += sr * cr - si * ci
+                sumImag += sr * ci + si * cr
+            }
+            outReal[f] = sumReal
+            outImag[f] = sumImag
+        }
+        return (outReal, outImag)
+    }
+
+    private func appendFrame(_ frame: [Float], to history: inout [Float], width: Int) {
+        precondition(frame.count == width)
+        let retained = history.count - width
+        history.withUnsafeMutableBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            memmove(base, base + width, retained * MemoryLayout<Float>.stride)
+            base.advanced(by: retained).update(from: frame, count: width)
+        }
+    }
+
+    private func makeFloat16Array(shape: [Int]) -> MLMultiArray? {
+        try? MLMultiArray(shape: shape.map(NSNumber.init), dataType: .float16)
+    }
+
+    private func makeFloat16Array(shape: [Int], values: [Float]) throws -> MLMultiArray {
+        let array = try MLMultiArray(shape: shape.map(NSNumber.init), dataType: .float16)
+        guard array.count == values.count else {
+            throw CoreMLEngineError.streamingInputShapeMismatch
+        }
+        let destination = array.dataPointer.assumingMemoryBound(to: Float16.self)
+        for index in values.indices {
+            destination[index] = Float16(values[index])
+        }
+        return array
+    }
+
+    private func copyMultiArray(_ source: MLMultiArray, to destination: MLMultiArray) {
+        precondition(source.dataType == destination.dataType)
+        precondition(source.count == destination.count)
+        guard isContiguous(source), isContiguous(destination) else {
+            copyStridedMultiArray(source, to: destination)
+            return
+        }
+        let byteCount: Int
+        switch source.dataType {
+        case .float16:
+            byteCount = source.count * MemoryLayout<Float16>.stride
+        case .float32:
+            byteCount = source.count * MemoryLayout<Float>.stride
+        case .double:
+            byteCount = source.count * MemoryLayout<Double>.stride
+        case .int32:
+            byteCount = source.count * MemoryLayout<Int32>.stride
+        case .int8:
+            byteCount = source.count * MemoryLayout<Int8>.stride
+        @unknown default:
+            preconditionFailure("Unsupported Core ML state type: \(source.dataType)")
+        }
+        memcpy(destination.dataPointer, source.dataPointer, byteCount)
+    }
+
+    private func copyStridedMultiArray(_ source: MLMultiArray, to destination: MLMultiArray) {
+        let sourceStrides = source.strides.map(\.intValue)
+        let destinationStrides = destination.strides.map(\.intValue)
+        switch source.dataType {
+        case .float16:
+            copyStridedValues(
+                from: source.dataPointer.assumingMemoryBound(to: Float16.self),
+                sourceStrides: sourceStrides,
+                to: destination.dataPointer.assumingMemoryBound(to: Float16.self),
+                destinationStrides: destinationStrides,
+                shape: source.shape.map(\.intValue)
+            )
+        case .float32:
+            copyStridedValues(
+                from: source.dataPointer.assumingMemoryBound(to: Float.self),
+                sourceStrides: sourceStrides,
+                to: destination.dataPointer.assumingMemoryBound(to: Float.self),
+                destinationStrides: destinationStrides,
+                shape: source.shape.map(\.intValue)
+            )
+        default:
+            preconditionFailure("Unsupported strided Core ML state type: \(source.dataType)")
+        }
+    }
+
+    private func copyStridedValues<T>(
+        from source: UnsafePointer<T>,
+        sourceStrides: [Int],
+        to destination: UnsafeMutablePointer<T>,
+        destinationStrides: [Int],
+        shape: [Int]
+    ) {
+        for linearIndex in 0..<shape.reduce(1, *) {
+            let sourceOffset = stridedOffset(
+                linearIndex: linearIndex, shape: shape, strides: sourceStrides
+            )
+            let destinationOffset = stridedOffset(
+                linearIndex: linearIndex, shape: shape, strides: destinationStrides
+            )
+            destination[destinationOffset] = source[sourceOffset]
+        }
+    }
+
+    private func isContiguous(_ array: MLMultiArray) -> Bool {
+        let shape = array.shape.map(\.intValue)
+        let strides = array.strides.map(\.intValue)
+        var expectedStride = 1
+        for dimension in shape.indices.reversed() {
+            if shape[dimension] > 1, strides[dimension] != expectedStride {
+                return false
+            }
+            expectedStride *= shape[dimension]
+        }
+        return true
+    }
+
+    private func stridedOffset(linearIndex: Int, shape: [Int], strides: [Int]) -> Int {
+        var remainder = linearIndex
+        var offset = 0
+        for dimension in shape.indices.reversed() {
+            let coordinate = remainder % shape[dimension]
+            remainder /= shape[dimension]
+            offset += coordinate * strides[dimension]
+        }
+        return offset
     }
 
     // MARK: - Offline
 
+    /// Enhances a complete 48 kHz mono signal and preserves its sample count.
     public func enhanceOffline(_ audio: MLXArray, model: DeepFilterNetModel) throws -> MLXArray {
-        guard coreMLModel != nil else {
-            throw CoreMLEngineError.modelNotLoaded
+        let samples = audio.asType(.float32).asArray(Float.self)
+        // Retain compatibility with local conversion outputs that include the
+        // optional whole-sequence graph. Published model snapshots intentionally
+        // contain only the accurate stateful graph, so use that graph hop by hop.
+        try? loadBatchCoreMLModelIfNeeded()
+        guard batchCoreMLModel != nil else {
+            reset()
+            var output = [Float]()
+            output.reserveCapacity(samples.count)
+            var offset = 0
+            while offset < samples.count {
+                let count = min(hopSize, samples.count - offset)
+                var hop = [Float](repeating: 0, count: hopSize)
+                hop.replaceSubrange(0..<count, with: samples[offset..<(offset + count)])
+                output.append(contentsOf: try processHop(hop))
+                offset += count
+            }
+            output.append(contentsOf: try flush())
+            if output.count > samples.count { output.removeLast(output.count - samples.count) }
+            if output.count < samples.count {
+                output.append(contentsOf: repeatElement(0, count: samples.count - output.count))
+            }
+            return MLXArray(output)
         }
 
-        let samples = audio.asType(.float32).asArray(Float.self)
         resetState()
         let enhanced = try processFullAudio(samples)
         return MLXArray(enhanced)
@@ -315,7 +582,7 @@ public final class CoreMLStreamingEngine: StreamingEngine {
     /// 6. Combine: DF-enhanced for bins 0..<96, ERB-masked for bins 96..<481
     /// 7. ISTFT synthesis with overlap-add
     private func processFullAudio(_ audio: [Float]) throws -> [Float] {
-        guard let model = coreMLModel else {
+        guard let model = batchCoreMLModel else {
             throw CoreMLEngineError.modelNotLoaded
         }
 
@@ -483,8 +750,8 @@ public final class CoreMLStreamingEngine: StreamingEngine {
             // Copy first freqBins (481) unique bins (conjugate symmetry)
             let baseIdx = frame * freqBins
             for k in 0..<freqBins {
-                real[baseIdx + k] = outReal[k]
-                imag[baseIdx + k] = outImag[k]
+                real[baseIdx + k] = outReal[k] * wnorm
+                imag[baseIdx + k] = outImag[k] * wnorm
             }
         }
 
@@ -518,10 +785,10 @@ public final class CoreMLStreamingEngine: StreamingEngine {
         for frame in 0..<numFrames {
             let baseIdx = frame * freqBins
 
-            // Fill first freqBins (481) bins
+            // Undo analysis normalization before the inverse transform.
             for k in 0..<freqBins {
-                fullReal[k] = real[baseIdx + k]
-                fullImag[k] = imag[baseIdx + k]
+                fullReal[k] = real[baseIdx + k] / wnorm
+                fullImag[k] = imag[baseIdx + k] / wnorm
             }
 
             // Reconstruct conjugate symmetric part: X[N-k] = conj(X[k])
@@ -642,7 +909,28 @@ public final class CoreMLStreamingEngine: StreamingEngine {
     private func extractMLMultiArrayFlat(
         _ array: MLMultiArray, into output: inout [Float], count: Int
     ) {
-        if array.dataType == .float16 {
+        if !isContiguous(array) {
+            let shape = array.shape.map(\.intValue)
+            let strides = array.strides.map(\.intValue)
+            switch array.dataType {
+            case .float16:
+                let source = array.dataPointer.assumingMemoryBound(to: Float16.self)
+                for index in 0..<count {
+                    output[index] = Float(source[stridedOffset(
+                        linearIndex: index, shape: shape, strides: strides
+                    )])
+                }
+            case .float32:
+                let source = array.dataPointer.assumingMemoryBound(to: Float.self)
+                for index in 0..<count {
+                    output[index] = source[stridedOffset(
+                        linearIndex: index, shape: shape, strides: strides
+                    )]
+                }
+            default:
+                preconditionFailure("Unsupported Core ML output type: \(array.dataType)")
+            }
+        } else if array.dataType == .float16 {
             var source = vImage_Buffer(
                 data: array.dataPointer,
                 height: 1,
@@ -852,17 +1140,36 @@ private enum NpzReader {
 
 // MARK: - Error Types
 
-enum CoreMLEngineError: Error, LocalizedError {
+/// Errors reported by the low-level DeepFilterNet3 Core ML runtime.
+public enum CoreMLEngineError: Error, LocalizedError {
+    case unsupportedModel(String)
     case modelNotLoaded
+    case streamingModelNotLoaded
     case predictionOutputMissing
+    case streamingPredictionOutputMissing
+    case streamingStateMissing
+    case streamingInputShapeMismatch
+    case invalidHopSize(expected: Int, actual: Int)
     case fftSetupFailed
 
-    var errorDescription: String? {
+    public var errorDescription: String? {
         switch self {
+        case .unsupportedModel(let version):
+            return "DeepFilterNet3 Core ML does not support model version \(version)"
         case .modelNotLoaded:
-            return "CoreML model not loaded. Download from: aufklarer/DeepFilterNet3-CoreML"
+            return "Optional DeepFilterNet3 batch Core ML model is not available"
+        case .streamingModelNotLoaded:
+            return "DeepFilterNet3-Streaming.mlpackage or .mlmodelc was not found in the selected model directory"
         case .predictionOutputMissing:
             return "CoreML prediction did not produce expected outputs (erb_mask, df_coefs)"
+        case .streamingPredictionOutputMissing:
+            return "CoreML streaming prediction did not return mask, coefficients, and recurrent state"
+        case .streamingStateMissing:
+            return "CoreML streaming recurrent state was not initialized"
+        case .streamingInputShapeMismatch:
+            return "CoreML streaming input shape does not match the converted model"
+        case .invalidHopSize(let expected, let actual):
+            return "CoreML streaming requires \(expected) samples per hop; received \(actual)"
         case .fftSetupFailed:
             return "Failed to create vDSP DFT setup for FFT"
         }

@@ -1,0 +1,59 @@
+{
+  "metadata": {
+    "input": "<test-fixtures>/DeepFilterNet/sample-audio/Extract-short.wav",
+    "input_sha256": "886dfa548d4ce209ecd7a95746cd133ae8afedc828d9a3bd35b83cbe2810bf8e",
+    "profile": "dpdfnet8_hr",
+    "resampled_input": "<repo>/outputs/compare/dpdfnet8_hr_coreml_final_60s_input_48000hz.wav",
+    "resampled_input_sha256": "4920a6683a6303d8c0e777819eab93cd9549ea25cd4b74a3e18db310f1886fd4",
+    "sample_rate": 48000,
+    "samples": 2880000,
+    "duration_seconds": 60.0,
+    "duration_policy": "crop_or_silence_pad",
+    "onnx_model": "<model-assets>/DPDFNet/models/onnx/dpdfnet8_48khz_hr.onnx",
+    "onnx_sha256": "7b3afbb260a08fe9af3d16e3bda992971be1e7e951d1dee7c2d235f5c43f5631",
+    "mlx_model": "<model-assets>/DPDFNet/converted-mlx/dpdfnet8_48khz_hr/model.safetensors",
+    "mlx_sha256": "f4f30be629b89e8a948e896c0ff94ed40be4dd3bb802b4ffcff226ed60f4f386",
+    "coreml_model_root": "<model-assets>/DPDFNet/coreml",
+    "swift_binary": "<repo>/.build/arm64-apple-macosx/release/deepfilternet-mlx",
+    "quality_gates": {
+      "exact_output_length": true,
+      "finite_samples": true,
+      "best_lag_samples": 0,
+      "minimum_zero_lag_correlation": 0.999,
+      "maximum_rmse": 0.002,
+      "minimum_linear_gain": 0.995,
+      "maximum_linear_gain": 1.005,
+      "minimum_spectrogram_db_correlation": 0.995
+    }
+  },
+  "quality": {
+    "swift_stream_coreml_fp32": {
+      "reference_samples": 2880000,
+      "test_samples": 2880000,
+      "compared_samples": 2880000,
+      "finite": true,
+      "zero_lag_correlation": 0.9999996563755386,
+      "best_lag_samples": 0,
+      "best_lag_correlation": 0.9999996563755386,
+      "rmse": 7.115014149147321e-05,
+      "mae": 2.6745462977701548e-05,
+      "max_abs_error": 0.004323482513427734,
+      "mean_error": 3.3566438539948866e-08,
+      "snr_db": 61.62485595484988,
+      "reference_rms": 0.08578642422552726,
+      "test_rms": 0.08578855435381,
+      "linear_gain": 1.0000244869346588,
+      "linear_offset": 3.3397790308946206e-08,
+      "spectrogram_db_correlation": 0.9999681257927884,
+      "spectrogram_db_rmse": 0.0855407863855362,
+      "spectrogram_db_mae": 0.01785949617624283,
+      "weighted_phase_mae_radians": 0.0003832971560768783,
+      "frame_rms_correlation": 0.999999778870744,
+      "frame_rms_rmse": 4.801574337515149e-05,
+      "band_energy_db_mean_abs": 0.002985293658905179,
+      "band_energy_db_max_abs": 0.016466188331022952,
+      "clipped_sample_count": 10,
+      "passes": true
+    }
+  }
+}

@@ -2,10 +2,10 @@
 """Benchmark DeepFilterNet-mlx CLI against Rust DeepFilterNet binaries.
 
 Usage:
-  python Scripts/benchmark_runtime.py \
+  python Scripts/Benchmarking/benchmark_runtime.py \
     --input /path/to/test.wav \
     --model /path/to/DeepFilterNet3 \
-    --out-dir /tmp/dfn-bench
+    --out-dir outputs/benchmark/runtime
 
 Optional Rust commands:
   --rust-offline-cmd "deep-filter {input} -o {output}"

@@ -1,0 +1,131 @@
+{
+  "metric": "whole-file throughput",
+  "input": "Extract-short.wav",
+  "duration_seconds": [
+    60.0
+  ],
+  "notes": [
+    "Swift values include process and model startup wall time.",
+    "Official ONNX values are model inference time excluding session creation and STFT/ISTFT.",
+    "All reported Swift outputs passed the corresponding official ONNX quality gate.",
+    "The source was silence-padded after resampling to reach the stated duration."
+  ],
+  "results": [
+    {
+      "model": "DPDFNet-4",
+      "variant": "official_onnx",
+      "display": "Official ONNX",
+      "audio_duration_seconds": 60.0,
+      "average_seconds": 8.718800102768,
+      "run_count": 1,
+      "realtime_factor": 0.14531333504613334,
+      "speed_x_realtime": 6.881680884156468,
+      "quality_passes": true
+    },
+    {
+      "model": "DPDFNet-4",
+      "variant": "swift_offline",
+      "display": "Swift offline",
+      "audio_duration_seconds": 60.0,
+      "average_seconds": 5.170279402363424,
+      "run_count": 3,
+      "realtime_factor": 0.08617132337272373,
+      "speed_x_realtime": 11.604788703019215,
+      "quality_passes": true
+    },
+    {
+      "model": "DPDFNet-4",
+      "variant": "swift_stream_accelerate",
+      "display": "Swift MLX + Accelerate",
+      "audio_duration_seconds": 60.0,
+      "average_seconds": 23.796315985673573,
+      "run_count": 3,
+      "realtime_factor": 0.3966052664278929,
+      "speed_x_realtime": 2.52139869197075,
+      "quality_passes": true
+    },
+    {
+      "model": "DPDFNet-4",
+      "variant": "swift_stream_mlx",
+      "display": "Swift MLX streaming",
+      "audio_duration_seconds": 60.0,
+      "average_seconds": 23.079447555666167,
+      "run_count": 3,
+      "realtime_factor": 0.3846574592611028,
+      "speed_x_realtime": 2.5997156065059093,
+      "quality_passes": true
+    },
+    {
+      "model": "DPDFNet-4",
+      "variant": "swift_stream_coreml_fp32",
+      "display": "Swift Core ML FP32",
+      "audio_duration_seconds": 60.0,
+      "average_seconds": 13.953348805662245,
+      "run_count": 3,
+      "realtime_factor": 0.23255581342770407,
+      "speed_x_realtime": 4.300043010151951,
+      "quality_passes": true
+    },
+    {
+      "model": "DPDFNet-8 48 kHz HR",
+      "variant": "official_onnx",
+      "display": "Official ONNX",
+      "audio_duration_seconds": 60.0,
+      "average_seconds": 22.464125425554812,
+      "run_count": 1,
+      "realtime_factor": 0.37440209042591355,
+      "speed_x_realtime": 2.6709252580892824,
+      "quality_passes": true
+    },
+    {
+      "model": "DPDFNet-8 48 kHz HR",
+      "variant": "swift_offline",
+      "display": "Swift offline",
+      "audio_duration_seconds": 60.0,
+      "average_seconds": 11.226315638651917,
+      "run_count": 3,
+      "realtime_factor": 0.1871052606441986,
+      "speed_x_realtime": 5.344585163223234,
+      "quality_passes": true
+    },
+    {
+      "model": "DPDFNet-8 48 kHz HR",
+      "variant": "swift_stream_accelerate",
+      "display": "Swift MLX + Accelerate",
+      "audio_duration_seconds": 60.0,
+      "average_seconds": 47.436437500000466,
+      "run_count": 1,
+      "realtime_factor": 0.7906072916666744,
+      "speed_x_realtime": 1.2648504643713898,
+      "quality_passes": true
+    },
+    {
+      "model": "DPDFNet-8 48 kHz HR",
+      "variant": "swift_stream_mlx",
+      "display": "Swift MLX streaming",
+      "audio_duration_seconds": 60.0,
+      "average_seconds": 40.208746916032396,
+      "run_count": 1,
+      "realtime_factor": 0.6701457819338733,
+      "speed_x_realtime": 1.492212630383571,
+      "quality_passes": true
+    },
+    {
+      "model": "DPDFNet-8 48 kHz HR",
+      "variant": "swift_stream_coreml_fp32",
+      "display": "Swift Core ML FP32",
+      "audio_duration_seconds": 60.0,
+      "average_seconds": 38.66360841697315,
+      "run_count": 1,
+      "realtime_factor": 0.6443934736162191,
+      "speed_x_realtime": 1.5518468776354635,
+      "quality_passes": true
+    }
+  ],
+  "sources": [
+    "outputs/benchmark/dpdfnet_60s_benchmark.json",
+    "outputs/benchmark/dpdfnet8_hr_60s_benchmark.json",
+    "outputs/benchmark/dpdfnet_coreml_final_60s_benchmark.json",
+    "outputs/benchmark/dpdfnet8_hr_coreml_final_60s_benchmark.json"
+  ]
+}

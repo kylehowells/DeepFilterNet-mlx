@@ -1,4 +1,5 @@
 .DS_Store
+/.xcodebuild/
 /.build
 /Packages
 xcuserdata/
@@ -6,9 +7,12 @@ DerivedData/
 .swiftpm/configuration/registries.json
 .swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata
 .netrc
-/outputs
+/outputs/*
+!/outputs/benchmark/
+!/outputs/compare/
 __pycache__/
 *.pyc
+*.profraw
 /benchmark_results/
 /.cache/
 /models/

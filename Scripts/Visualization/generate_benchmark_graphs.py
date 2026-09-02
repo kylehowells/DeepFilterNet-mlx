@@ -3,8 +3,8 @@
 Generate benchmark comparison graphs from DeepFilterNet benchmark JSON results.
 
 Usage:
-    python Scripts/generate_benchmark_graphs.py benchmark_results/benchmark_2026-03-10_12-00-00.json
-    python Scripts/generate_benchmark_graphs.py benchmark_results/  # process all JSON files in dir
+    python Scripts/Visualization/generate_benchmark_graphs.py benchmark_results/benchmark_2026-03-10_12-00-00.json
+    python Scripts/Visualization/generate_benchmark_graphs.py benchmark_results/  # process all JSON files in dir
 """
 
 import json

@@ -13,6 +13,7 @@ public final class DeepFilterNetModel {
     public let modelVersion: String
     public let precision: DeepFilterNetPrecision
     public var isV1: Bool { modelVersion.lowercased() == "deepfilternet" }
+    public var isDPDFNet: Bool { config.modelType == "dpdfnet" }
     public var supportsStreaming: Bool { !isV1 }
     public var sampleRate: Int { config.sampleRate }
     public var performanceConfig: DeepFilterNetPerformanceConfig
@@ -216,15 +217,23 @@ public final class DeepFilterNetModel {
         let specIm = spec.imaginaryPart()
 
         let specMagSq = specRe.square() + specIm.square()
-        let erb = erbEnergies(specMagSq)
-        let erbDB = MLXArray(Float(10.0)) * (erb + MLXArray(Float(1e-10))).log10()
-        let featErb2D = isV1 ? bandMeanNormExact(erbDB) : bandMeanNorm(erbDB)
+        let featureDB: MLXArray
+        if config.featureType == "magnitude_48khz_hr" {
+            featureDB = MLXArray(Float(10.0))
+                * (MLX.sqrt(specMagSq) + MLXArray(Float(1e-10))).log10()
+        } else {
+            let erb = erbEnergies(specMagSq)
+            featureDB = MLXArray(Float(10.0)) * (erb + MLXArray(Float(1e-10))).log10()
+        }
+        let featErb2D = isV1
+            ? bandMeanNormExact(featureDB)
+            : bandMeanNorm(featureDB, initialState: config.magnitudeNormInit)
 
         let dfRe = specRe[0..., 0..<config.nbDf]
         let dfIm = specIm[0..., 0..<config.nbDf]
         let (dfFeatRe, dfFeatIm) = isV1
             ? bandUnitNormExact(real: dfRe, imag: dfIm)
-            : bandUnitNorm(real: dfRe, imag: dfIm)
+            : bandUnitNorm(real: dfRe, imag: dfIm, initialState: config.specNormInit)
 
         let featErb = featErb2D.expandedDimensions(axis: 0).expandedDimensions(axis: 0)
         let featDf = MLX.stacked([dfFeatRe, dfFeatIm], axis: -1)
@@ -287,6 +296,7 @@ public final class DeepFilterNetModel {
         let delay = config.fftSize - config.hopSize
         let end = min(delay + origLen, audioOut.shape[0])
         audioOut = audioOut[delay..<end]
+        audioOut = Self.fitAudioLength(audioOut, target: origLen)
         return MLX.clip(audioOut, min: -1.0, max: 1.0)
     }
 
@@ -343,7 +353,22 @@ public final class DeepFilterNetModel {
         if outputChunks.isEmpty {
             return MLXArray.zeros([0], type: Float.self)
         }
-        return MLX.clip(MLX.concatenated(outputChunks, axis: 0), min: -1.0, max: 1.0)
+        let output = Self.fitAudioLength(
+            MLX.concatenated(outputChunks, axis: 0),
+            target: samples.shape[0]
+        )
+        return MLX.clip(output, min: -1.0, max: 1.0)
+    }
+
+    private static func fitAudioLength(_ audio: MLXArray, target: Int) -> MLXArray {
+        guard target > 0 else { return MLXArray.zeros([0], type: Float.self) }
+        if audio.shape[0] >= target {
+            return audio[0..<target]
+        }
+        return MLX.concatenated([
+            audio,
+            MLXArray.zeros([target - audio.shape[0]], type: Float.self),
+        ], axis: 0)
     }
 
     public func enhanceStreaming(

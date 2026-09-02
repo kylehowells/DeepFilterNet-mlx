@@ -36,11 +36,14 @@ final class BenchmarkMacApp: NSObject, NSApplicationDelegate {
             audioSamples: audio.asType(.float32).asArray(Float.self),
             sampleRate: sampleRate
         )
+        guard let resourceDirectory = Bundle.main.resourceURL else {
+            throw BenchmarkMacError.missingResources
+        }
         let engines: [StreamingEngine] = [
             MLXStreamingEngine(),
             CPUAccelerateEngine(),
             HybridStreamingEngine(),
-            CoreMLStreamingEngine(),
+            CoreMLStreamingEngine(modelDirectory: resourceDirectory),
         ]
         var results = [LiveBenchmarkResult]()
 

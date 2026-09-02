@@ -27,6 +27,7 @@ public final class BenchmarkRunner {
         engine: StreamingEngine,
         warmupRuns: Int = 1,
         measureRuns: Int = 3,
+        batchSize: Int = 1,
         verbose: Bool = true
     ) throws -> StreamingBenchmarkResult {
         if verbose {
@@ -45,7 +46,7 @@ public final class BenchmarkRunner {
                 print("  [\(engine.engineType.displayName)] Warmup \(w + 1)/\(warmupRuns)...")
             }
             engine.reset()
-            _ = try runStreamingPass(engine: engine)
+            _ = try runStreamingPass(engine: engine, batchSize: batchSize)
         }
 
         // Measurement runs
@@ -57,7 +58,10 @@ public final class BenchmarkRunner {
                 print("  [\(engine.engineType.displayName)] Measure \(r + 1)/\(measureRuns)...")
             }
             engine.reset()
-            let (timings, totalTime) = try runStreamingPassTimed(engine: engine)
+            let (timings, totalTime) = try runStreamingPassTimed(
+                engine: engine,
+                batchSize: batchSize
+            )
             allTimings.append(timings)
             allTotals.append(totalTime)
         }
@@ -75,16 +79,19 @@ public final class BenchmarkRunner {
         let steadyHops = Array(bestTimings.dropFirst(2))
         let steadyPerHop: Double
         if steadyHops.isEmpty {
-            steadyPerHop = startupTime / max(1, Double(startupHops.count))
+            let hopCount = startupHops.reduce(0) { $0 + $1.hopCount }
+            steadyPerHop = startupTime / max(1, Double(hopCount))
         } else {
-            let sorted = steadyHops.map(\.durationSeconds).sorted()
+            let sorted = steadyHops.map(\.durationPerHopSeconds).sorted()
             steadyPerHop = sorted[sorted.count / 2]
         }
 
         let result = StreamingBenchmarkResult(
             engineType: engine.engineType,
             audioLengthSeconds: audioLengthSeconds,
-            totalHops: bestTimings.count,
+            totalHops: bestTimings.reduce(0) { $0 + $1.hopCount },
+            batchSize: max(1, batchSize),
+            catchUpBatchingSupported: engine.supportsCatchUpBatching,
             initTimeSeconds: initTime,
             startupTimeSeconds: startupTime,
             steadyStatePerHopSeconds: steadyPerHop,
@@ -93,7 +100,8 @@ public final class BenchmarkRunner {
         )
 
         if verbose {
-            print(String(format: "  [\(engine.engineType.displayName)] Total: %.3fs, Startup: %.3fms/hop, Steady: %.3fms/hop, RT: %.1fx",
+            print(String(format: "  [\(engine.engineType.displayName)] Batch: %d, Total: %.3fs, Startup: %.3fms/hop, Steady: %.3fms/hop, RT: %.1fx",
+                         result.batchSize,
                          result.totalStreamingTimeSeconds,
                          result.startupPerHopMs,
                          result.steadyStatePerHopMs,
@@ -171,6 +179,10 @@ public final class BenchmarkRunner {
         engine: StreamingEngine,
         maximumDurationSeconds: Double? = nil,
         warmupHops: Int = 8,
+        catchUpEnabled: Bool = false,
+        maximumCatchUpHops: Int = 8,
+        injectedStallHop: Int? = nil,
+        injectedStallSeconds: Double = 0,
         verbose: Bool = true
     ) throws -> LiveBenchmarkResult {
         let availableHops = audioSamples.count / hopSize
@@ -199,29 +211,92 @@ public final class BenchmarkRunner {
         var deadlineMisses = 0
         var outputSamplesSeen = 0
         var outputHopsDuringCapture = 0
+        var submissionCount = 0
+        var submittedHopCount = 0
+        var catchUpBatchCount = 0
+        var maximumBatchSize = 1
+        var finalQueueDelay = 0.0
+        var stallWasInjected = false
+        var recoveryHopCount: Int?
+        var recoveryTime: Double?
+        var stallEndTime: Double?
 
         // Leave enough time for the first scheduled callback to establish a
         // clean time origin after preparation and reset.
         let scheduledStart = CFAbsoluteTimeGetCurrent() + 0.050
 
-        for hopIndex in 0..<totalHops {
+        var hopIndex = 0
+        while hopIndex < totalHops {
             let captureTime = scheduledStart + Double(hopIndex) * hopInterval
             let now = CFAbsoluteTimeGetCurrent()
             if now < captureTime {
                 Thread.sleep(forTimeInterval: captureTime - now)
             }
 
+            if !stallWasInjected,
+               injectedStallSeconds > 0,
+               let injectedStallHop,
+               hopIndex >= injectedStallHop {
+                Thread.sleep(forTimeInterval: injectedStallSeconds)
+                stallWasInjected = true
+                stallEndTime = CFAbsoluteTimeGetCurrent()
+            }
+
             let processingStart = CFAbsoluteTimeGetCurrent()
-            queueDelays.append(max(0, processingStart - captureTime))
-
-            let offset = hopIndex * hopSize
-            let hop = Array(audioSamples[offset..<(offset + hopSize)])
-            let output = try engine.processHop(hop)
+            let availableHopCount: Int
+            if catchUpEnabled {
+                let elapsed = max(0, processingStart - scheduledStart)
+                let captured = min(
+                    totalHops,
+                    Int(floor(elapsed / hopInterval)) + 1
+                )
+                availableHopCount = max(1, captured - hopIndex)
+            } else {
+                availableHopCount = 1
+            }
+            let batchCount = min(
+                totalHops - hopIndex,
+                min(max(1, maximumCatchUpHops), availableHopCount)
+            )
+            var hops = [[Float]]()
+            hops.reserveCapacity(batchCount)
+            for batchOffset in 0..<batchCount {
+                let inputHop = hopIndex + batchOffset
+                let inputCaptureTime = scheduledStart + Double(inputHop) * hopInterval
+                queueDelays.append(max(0, processingStart - inputCaptureTime))
+                let offset = inputHop * hopSize
+                hops.append(Array(audioSamples[offset..<(offset + hopSize)]))
+            }
+            let output = try engine.processHops(hops)
             let processingEnd = CFAbsoluteTimeGetCurrent()
-            processingTimes.append(processingEnd - processingStart)
+            let processingTime = processingEnd - processingStart
+            processingTimes.append(contentsOf: repeatElement(processingTime, count: batchCount))
 
-            if processingEnd > captureTime + hopInterval {
-                deadlineMisses += 1
+            let nextHopIndex = hopIndex + batchCount
+            let nextCaptureTime = scheduledStart + Double(nextHopIndex) * hopInterval
+            finalQueueDelay = max(0, processingEnd - nextCaptureTime)
+            if stallWasInjected,
+               recoveryHopCount == nil,
+               finalQueueDelay < hopInterval,
+               let injectedStallHop {
+                recoveryHopCount = max(0, nextHopIndex - injectedStallHop)
+                if let stallEndTime {
+                    recoveryTime = max(0, processingEnd - stallEndTime)
+                }
+            }
+
+            for batchOffset in 0..<batchCount {
+                let inputHop = hopIndex + batchOffset
+                let inputCaptureTime = scheduledStart + Double(inputHop) * hopInterval
+                if processingEnd > inputCaptureTime + hopInterval {
+                    deadlineMisses += 1
+                }
+            }
+            submissionCount += 1
+            submittedHopCount += batchCount
+            maximumBatchSize = max(maximumBatchSize, batchCount)
+            if batchCount > 1 {
+                catchUpBatchCount += 1
             }
 
             appendOutputLatencies(
@@ -234,6 +309,7 @@ public final class BenchmarkRunner {
                 hopInterval: hopInterval
             )
             outputHopsDuringCapture = outputSamplesSeen / hopSize
+            hopIndex += batchCount
         }
 
         let flushStart = CFAbsoluteTimeGetCurrent()
@@ -257,10 +333,23 @@ public final class BenchmarkRunner {
             outputHopsDuringCapture: outputHopsDuringCapture,
             outputHopsTotal: min(totalHops, outputSamplesSeen / hopSize),
             deadlineMisses: deadlineMisses,
+            catchUpEnabled: catchUpEnabled,
+            catchUpBatchingSupported: engine.supportsCatchUpBatching,
+            catchUpBatchCount: catchUpBatchCount,
+            maximumCatchUpBatchSize: maximumBatchSize,
+            averageSubmissionBatchSize: Double(submittedHopCount) / Double(max(1, submissionCount)),
             processingLatencyP50Seconds: percentile(processingTimes, 0.50) ?? 0,
             processingLatencyP95Seconds: percentile(processingTimes, 0.95) ?? 0,
             processingLatencyP99Seconds: percentile(processingTimes, 0.99) ?? 0,
+            maximumProcessingLatencySeconds: processingTimes.max() ?? 0,
             queueDelayP95Seconds: percentile(queueDelays, 0.95) ?? 0,
+            maximumQueueDelaySeconds: queueDelays.max() ?? 0,
+            finalQueueDelaySeconds: finalQueueDelay,
+            injectedStallHop: stallWasInjected ? injectedStallHop : nil,
+            injectedStallSeconds: stallWasInjected ? injectedStallSeconds : 0,
+            recoveredAfterStall: stallWasInjected ? recoveryHopCount != nil : nil,
+            recoveryHopCount: recoveryHopCount,
+            recoveryTimeSeconds: recoveryTime,
             inputToOutputLatencyP50Seconds: percentile(outputLatencies, 0.50),
             inputToOutputLatencyP95Seconds: percentile(outputLatencies, 0.95),
             inputToOutputLatencyP99Seconds: percentile(outputLatencies, 0.99),
@@ -271,7 +360,8 @@ public final class BenchmarkRunner {
 
         if verbose {
             let outputP95 = result.inputToOutputLatencyP95Seconds.map { String(format: "%.3fms", $0 * 1000.0) } ?? "no output"
-            print(String(format: "  [%@] Live: compute p50/p95/p99 %.3f/%.3f/%.3fms, output p95 %@, misses %d/%d, live %@",
+            let recovery = result.recoveredAfterStall.map { $0 ? "yes" : "no" } ?? "n/a"
+            print(String(format: "  [%@] Live: compute p50/p95/p99 %.3f/%.3f/%.3fms, output p95 %@, misses %d/%d, catch-up batches %d (max %d), final queue %.3fms, recovered %@, live %@",
                          engine.engineType.displayName,
                          result.processingLatencyP50Seconds * 1000.0,
                          result.processingLatencyP95Seconds * 1000.0,
@@ -279,6 +369,10 @@ public final class BenchmarkRunner {
                          outputP95,
                          result.deadlineMisses,
                          result.totalHops,
+                         result.catchUpBatchCount,
+                         result.maximumCatchUpBatchSize,
+                         result.finalQueueDelaySeconds * 1000.0,
+                         recovery,
                          result.isLiveCapable ? "yes" : "no"))
         }
 
@@ -288,14 +382,21 @@ public final class BenchmarkRunner {
     // MARK: - Helpers
 
     /// Run streaming pass, discard output, return output sample count
-    private func runStreamingPass(engine: StreamingEngine) throws -> Int {
+    private func runStreamingPass(engine: StreamingEngine, batchSize: Int) throws -> Int {
         var offset = 0
         var totalOut = 0
+        let batchSize = max(1, batchSize)
         while offset + hopSize <= audioSamples.count {
-            let hop = Array(audioSamples[offset..<(offset + hopSize)])
-            let out = try engine.processHop(hop)
+            let availableHops = (audioSamples.count - offset) / hopSize
+            let currentBatch = min(batchSize, availableHops)
+            var hops = [[Float]]()
+            hops.reserveCapacity(currentBatch)
+            for _ in 0..<currentBatch {
+                hops.append(Array(audioSamples[offset..<(offset + hopSize)]))
+                offset += hopSize
+            }
+            let out = try engine.processHops(hops)
             totalOut += out.count
-            offset += hopSize
         }
         let tail = try engine.flush()
         totalOut += tail.count
@@ -303,32 +404,46 @@ public final class BenchmarkRunner {
     }
 
     /// Run streaming pass with per-hop timing
-    private func runStreamingPassTimed(engine: StreamingEngine) throws -> ([HopTiming], Double) {
+    private func runStreamingPassTimed(
+        engine: StreamingEngine,
+        batchSize: Int
+    ) throws -> ([HopTiming], Double) {
         var timings = [HopTiming]()
         var offset = 0
         var hopIdx = 0
 
         let totalStart = CFAbsoluteTimeGetCurrent()
 
+        let batchSize = max(1, batchSize)
         while offset + hopSize <= audioSamples.count {
-            let hop = Array(audioSamples[offset..<(offset + hopSize)])
+            let availableHops = (audioSamples.count - offset) / hopSize
+            let currentBatch = min(batchSize, availableHops)
+            var hops = [[Float]]()
+            hops.reserveCapacity(currentBatch)
+            for _ in 0..<currentBatch {
+                hops.append(Array(audioSamples[offset..<(offset + hopSize)]))
+                offset += hopSize
+            }
             let t0 = CFAbsoluteTimeGetCurrent()
-            let out = try engine.processHop(hop)
+            let out = try engine.processHops(hops)
             let dt = CFAbsoluteTimeGetCurrent() - t0
 
             // Only record hops that produce output (skip initial buffering)
             if !out.isEmpty {
-                timings.append(HopTiming(hopIndex: hopIdx, durationSeconds: dt))
-                hopIdx += 1
+                timings.append(HopTiming(
+                    hopIndex: hopIdx,
+                    hopCount: currentBatch,
+                    durationSeconds: dt
+                ))
+                hopIdx += currentBatch
             }
-            offset += hopSize
         }
 
         let t0 = CFAbsoluteTimeGetCurrent()
         _ = try engine.flush()
         let flushDt = CFAbsoluteTimeGetCurrent() - t0
         if flushDt > 0.0001 {
-            timings.append(HopTiming(hopIndex: hopIdx, durationSeconds: flushDt))
+            timings.append(HopTiming(hopIndex: hopIdx, hopCount: 1, durationSeconds: flushDt))
         }
 
         let totalTime = CFAbsoluteTimeGetCurrent() - totalStart

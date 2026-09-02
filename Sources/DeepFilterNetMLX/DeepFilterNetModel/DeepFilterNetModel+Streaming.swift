@@ -4,16 +4,16 @@ import HuggingFace
 import MLX
 import MLXNN
 
-extension DeepFilterNetModel {
+public extension DeepFilterNetModel {
     // MARK: - Streaming
 
-    public final class DeepFilterNetStreamer {
+    final class DeepFilterNetStreamer {
         final class StreamGRULayer {
             let wihT: MLXArray
             let whhT: MLXArray
             let bih: MLXArray
             let bhh: MLXArray
-            var compiledStepCache: [String: (@Sendable ([MLXArray]) -> [MLXArray])] = [:]
+            var compiledStepCache: [String: @Sendable ([MLXArray]) -> [MLXArray]] = [:]
 
             // Pre-extracted CPU arrays for Accelerate GRU path
             let cpuWIH: [Float]
@@ -31,23 +31,47 @@ extension DeepFilterNetModel {
 
                 // Pre-extract weights to CPU for Accelerate path
                 eval(wihT, whhT, bih, bhh)
-                self.cpuWIH = wihT.asType(.float32).reshaped([-1]).asArray(Float.self)
-                self.cpuWHH = whhT.asType(.float32).reshaped([-1]).asArray(Float.self)
-                self.cpuBiasIH = bih.asType(.float32).reshaped([-1]).asArray(Float.self)
-                self.cpuBiasHH = bhh.asType(.float32).reshaped([-1]).asArray(Float.self)
+                cpuWIH = wihT.asType(.float32).reshaped([-1]).asArray(Float.self)
+                cpuWHH = whhT.asType(.float32).reshaped([-1]).asArray(Float.self)
+                cpuBiasIH = bih.asType(.float32).reshaped([-1]).asArray(Float.self)
+                cpuBiasHH = bhh.asType(.float32).reshaped([-1]).asArray(Float.self)
                 // wihT shape: [inputSize, 3*hiddenSize]
-                self.inputSize = wihT.shape[0]
-                self.hiddenSize = wihT.shape[1] / 3
+                inputSize = wihT.shape[0]
+                hiddenSize = wihT.shape[1] / 3
             }
         }
 
         struct StreamGRU {
             let linearInWeight: MLXArray
+            let linearInBias: MLXArray?
             let layers: [StreamGRULayer]
             let linearOutWeight: MLXArray?
+            let linearOutBias: MLXArray?
         }
 
-        struct StreamConvLayer {
+        struct StreamDPRNNBlock {
+            let intraForward: StreamGRULayer
+            let intraReverse: StreamGRULayer
+            let intraLinearWeight: MLXArray
+            let intraLinearBias: MLXArray
+            let intraNormWeight: MLXArray
+            let intraNormBias: MLXArray
+            let inter: StreamGRULayer
+            let interLinearWeight: MLXArray
+            let interLinearBias: MLXArray
+            let interNormWeight: MLXArray
+            let interNormBias: MLXArray
+            let cpuIntraLinearWeight: [Float]
+            let cpuIntraLinearBias: [Float]
+            let cpuIntraNormWeight: [Float]
+            let cpuIntraNormBias: [Float]
+            let cpuInterLinearWeight: [Float]
+            let cpuInterLinearBias: [Float]
+            let cpuInterNormWeight: [Float]
+            let cpuInterNormBias: [Float]
+        }
+
+        struct StreamConvLayer: @unchecked Sendable {
             let mainWeightOHWI: MLXArray
             let pointwiseWeightOHWI: MLXArray?
             let bnScale: MLXArray
@@ -87,19 +111,30 @@ extension DeepFilterNetModel {
         let zeroEncErbFrame: MLXArray
         let zeroEncDfFrame: MLXArray
         let zeroDfConvpFrame: MLXArray
+        let zeroDPDFMaskedSpecFrame: MLXArray
+        let zeroDPDFCoefsFrame: MLXArray
         let specRingCapacity: Int
         let dfConvpKernelSizeT: Int
         let dfSpecLeft: Int
         let analysisMemCount: Int
         let synthMemCount: Int
+        let outputDelaySamples: Int
+        let endPaddingFrames: Int
         let erbFBFrame: MLXArray?
         let lsnrWeight: MLXArray
         let lsnrBias: MLXArray
         let lsnrScale: MLXArray
         let lsnrOffset: MLXArray
         let encDfFcEmbWeight: MLXArray
+        let encDfFcEmbBias: MLXArray?
+        let encErbFcEmbWeight: MLXArray?
+        let encErbFcEmbBias: MLXArray?
+        let erbDecFcEmbWeight: MLXArray?
+        let erbDecFcEmbBias: MLXArray?
         let dfDecSkipWeight: MLXArray?
+        let dfDecSkipBias: MLXArray?
         let dfDecOutWeight: MLXArray
+        let dfDecOutBias: MLXArray?
         let encEmbGRU: StreamGRU
         let erbDecEmbGRU: StreamGRU
         let dfDecGRU: StreamGRU
@@ -109,6 +144,14 @@ extension DeepFilterNetModel {
         let encErbConv3: StreamConvLayer
         let encDfConv0: StreamConvLayer
         let encDfConv1: StreamConvLayer
+        let dprnnErbBlocks: [StreamDPRNNBlock]
+        let dprnnDfBlocks: [StreamDPRNNBlock]
+        let dprnnErbPackedWeights: MLXArray?
+        let dprnnDfPackedWeights: MLXArray?
+        var dprnnErbCPUState: [[Float]]
+        var dprnnDfCPUState: [[Float]]
+        var dprnnErbPackedState: MLXArray?
+        var dprnnDfPackedState: MLXArray?
 
         var pendingSamples = MLXArray.zeros([0], type: Float.self)
         var analysisMem: MLXArray
@@ -117,6 +160,8 @@ extension DeepFilterNetModel {
         var dfState: MLXArray
 
         let rings: DeepFilterNetStreamingRings
+        let dpdfMaskedSpecRing: TensorRingBuffer
+        let dpdfCoefsRing: TensorRingBuffer
         let recurrentState = DeepFilterNetStreamRecurrentState()
         var encErbSeqState: MLXArray
         var encDfSeqState: MLXArray
@@ -130,6 +175,9 @@ extension DeepFilterNetModel {
         var profFeaturesSeconds = 0.0
         var profInferSeconds = 0.0
         var profInferEncodeSeconds = 0.0
+        var profInferEncoderConvSeconds = 0.0
+        var profInferDPRNNSeconds = 0.0
+        var profInferProjectionSeconds = 0.0
         var profInferEmbSeconds = 0.0
         var profInferErbSeconds = 0.0
         var profInferDfSeconds = 0.0
@@ -140,6 +188,7 @@ extension DeepFilterNetModel {
         let compiledAnalysisStep: (@Sendable ([MLXArray]) -> [MLXArray])?
         let compiledFeatureStep: (@Sendable ([MLXArray]) -> [MLXArray])?
         let compiledSynthesisStep: (@Sendable ([MLXArray]) -> [MLXArray])?
+        let compiledStreamDPDFEncoderStep: (@Sendable ([MLXArray]) -> [MLXArray])?
         let compiledStreamErbDecoderStep: (@Sendable ([MLXArray]) -> [MLXArray])?
         let compiledStreamDfConvpStep: (@Sendable ([MLXArray]) -> [MLXArray])?
         let compiledStreamInferAssignStep: (@Sendable ([MLXArray]) -> [MLXArray])?
@@ -147,90 +196,112 @@ extension DeepFilterNetModel {
         public init(model: DeepFilterNetModel, config: DeepFilterNetStreamingConfig = DeepFilterNetStreamingConfig()) {
             self.model = model
             self.config = config
-            self.enableProfiling = config.enableProfiling
-            self.profilingForceEvalPerStage = config.profilingForceEvalPerStage
+            enableProfiling = config.enableProfiling
+            profilingForceEvalPerStage = config.profilingForceEvalPerStage
 
-            self.fftSize = model.config.fftSize
-            self.hopSize = model.config.hopSize
-            self.freqBins = model.config.freqBins
-            self.nbDf = model.config.nbDf
-            self.nbErb = model.config.nbErb
-            self.dfOrder = model.config.dfOrder
-            self.dfLookahead = model.config.dfLookahead
-            self.convLookahead = model.config.convLookahead
+            fftSize = model.config.fftSize
+            hopSize = model.config.hopSize
+            freqBins = model.config.freqBins
+            nbDf = model.config.nbDf
+            nbErb = model.config.nbErb
+            dfOrder = model.config.dfOrder
+            dfLookahead = model.config.dfLookahead
+            convLookahead = model.config.convLookahead
 
             let alpha = model.normAlpha()
-            self.alphaArray = MLXArray(alpha)
-            self.oneMinusAlphaArray = MLXArray(Float(1.0) - alpha)
-            self.fftScaleArray = MLXArray(Float(model.config.fftSize))
-            self.vorbisWindow = model.vorbisWindow.asType(.float32)
-            self.wnormArray = MLXArray(model.wnorm)
-            self.inferenceDType = model.inferenceDType
-            self.analysisMemCount = max(0, model.config.fftSize - model.config.hopSize)
-            self.synthMemCount = max(0, model.config.fftSize - model.config.hopSize)
-            self.zeroSpecFrame = MLXArray.zeros([model.config.freqBins, 2], type: Float.self)
-            self.zeroSpecLowFrame = zeroSpecFrame[0..<model.config.nbDf, 0...]
-            self.zeroSpecLowFrameInference = zeroSpecLowFrame.asType(model.inferenceDType)
-            self.zeroMaskFrame = MLXArray.zeros([1, 1, 1, model.config.nbErb], type: Float.self)
-            self.zeroMaskFrameInference = zeroMaskFrame.asType(model.inferenceDType)
-            self.zeroEncErbFrame = MLXArray.zeros([1, 1, 1, model.config.nbErb], type: Float.self).asType(model.inferenceDType)
-            self.zeroEncDfFrame = MLXArray.zeros([1, 2, 1, model.config.nbDf], type: Float.self).asType(model.inferenceDType)
-            self.zeroDfConvpFrame = MLXArray.zeros([1, model.config.convCh, 1, model.config.nbDf], type: Float.self).asType(model.inferenceDType)
-            self.dfConvpKernelSizeT = max(1, model.config.dfPathwayKernelSizeT)
+            alphaArray = MLXArray(alpha)
+            oneMinusAlphaArray = MLXArray(Float(1.0) - alpha)
+            fftScaleArray = MLXArray(Float(model.config.fftSize))
+            vorbisWindow = model.vorbisWindow.asType(.float32)
+            wnormArray = MLXArray(model.wnorm)
+            inferenceDType = model.inferenceDType
+            analysisMemCount = max(0, model.config.fftSize - model.config.hopSize)
+            synthMemCount = max(0, model.config.fftSize - model.config.hopSize)
+            let dpdfModelDelayFrames = model.isDPDFNet
+                ? model.config.convLookahead + model.config.dfLookahead
+                : 0
+            outputDelaySamples = analysisMemCount
+                + dpdfModelDelayFrames * model.config.hopSize
+            endPaddingFrames = max(0, config.padEndFrames) + dpdfModelDelayFrames
+            zeroSpecFrame = MLXArray.zeros([model.config.freqBins, 2], type: Float.self)
+            zeroSpecLowFrame = zeroSpecFrame[0 ..< model.config.nbDf, 0...]
+            zeroSpecLowFrameInference = zeroSpecLowFrame.asType(model.inferenceDType)
+            zeroMaskFrame = MLXArray.zeros([1, 1, 1, model.config.nbErb], type: Float.self)
+            zeroMaskFrameInference = zeroMaskFrame.asType(model.inferenceDType)
+            zeroEncErbFrame = MLXArray.zeros([1, 1, 1, model.config.nbErb], type: Float.self).asType(model.inferenceDType)
+            zeroEncDfFrame = MLXArray.zeros([1, 2, 1, model.config.nbDf], type: Float.self).asType(model.inferenceDType)
+            zeroDfConvpFrame = MLXArray.zeros([1, model.config.convCh, 1, model.config.nbDf], type: Float.self).asType(model.inferenceDType)
+            zeroDPDFMaskedSpecFrame = MLXArray.zeros(
+                [model.config.freqBins, 2],
+                type: Float.self
+            ).asType(model.inferenceDType)
+            zeroDPDFCoefsFrame = MLXArray.zeros(
+                [1, 1, model.config.nbDf, model.config.dfOrder * 2],
+                type: Float.self
+            ).asType(model.inferenceDType)
+            dfConvpKernelSizeT = max(1, model.config.dfPathwayKernelSizeT)
             let leftHistory = max(0, model.config.dfOrder - model.config.dfLookahead - 1)
-            self.dfSpecLeft = leftHistory
-            self.specRingCapacity = max(8, leftHistory + model.config.convLookahead + model.config.dfLookahead + 4)
-            if model.erbFB.shape.count == 2,
+            dfSpecLeft = leftHistory
+            specRingCapacity = max(8, leftHistory + model.config.convLookahead + model.config.dfLookahead + 4)
+            if model.config.featureType != "magnitude_48khz_hr",
+               model.erbFB.shape.count == 2,
                model.erbFB.shape[0] == model.config.freqBins,
                model.erbFB.shape[1] == model.config.nbErb
             {
-                self.erbFBFrame = model.erbFB.asType(.float32)
+                erbFBFrame = model.erbFB.asType(.float32)
             } else {
-                self.erbFBFrame = nil
+                erbFBFrame = nil
             }
-            self.lsnrWeight = (try? model.w("enc.lsnr_fc.0.weight")) ?? MLXArray.zeros([1, model.config.embHiddenDim], type: Float.self)
-            self.lsnrBias = (try? model.w("enc.lsnr_fc.0.bias")) ?? MLXArray.zeros([1], type: Float.self)
-            self.lsnrScale = MLXArray(Float(model.config.lsnrMax - model.config.lsnrMin)).asType(model.inferenceDType)
-            self.lsnrOffset = MLXArray(Float(model.config.lsnrMin)).asType(model.inferenceDType)
-            self.encDfFcEmbWeight = Self.requireWeight(model, key: "enc.df_fc_emb.0.weight")
-            self.dfDecSkipWeight = model.weights["df_dec.df_skip.weight"]
-            self.dfDecOutWeight = Self.requireWeight(model, key: "df_dec.df_out.0.weight")
-            self.encEmbGRU = Self.buildStreamGRU(model: model, prefix: "enc.emb_gru")
-            self.erbDecEmbGRU = Self.buildStreamGRU(model: model, prefix: "erb_dec.emb_gru")
-            self.dfDecGRU = Self.buildStreamGRU(model: model, prefix: "df_dec.df_gru")
-            self.encErbConv0 = Self.buildStreamConvLayer(
+            lsnrWeight = (try? model.w("enc.lsnr_fc.0.weight")) ?? MLXArray.zeros([1, model.config.embHiddenDim], type: Float.self)
+            lsnrBias = (try? model.w("enc.lsnr_fc.0.bias")) ?? MLXArray.zeros([1], type: Float.self)
+            lsnrScale = MLXArray(Float(model.config.lsnrMax - model.config.lsnrMin)).asType(model.inferenceDType)
+            lsnrOffset = MLXArray(Float(model.config.lsnrMin)).asType(model.inferenceDType)
+            encDfFcEmbWeight = Self.requireWeight(model, key: "enc.df_fc_emb.0.weight")
+            encDfFcEmbBias = model.weights["enc.df_fc_emb.0.bias"]
+            encErbFcEmbWeight = model.weights["enc.erb_fc_emb.0.weight"]
+            encErbFcEmbBias = model.weights["enc.erb_fc_emb.0.bias"]
+            erbDecFcEmbWeight = model.weights["erb_dec.erb_fc_emb.0.weight"]
+            erbDecFcEmbBias = model.weights["erb_dec.erb_fc_emb.0.bias"]
+            dfDecSkipWeight = model.weights["df_dec.df_skip.weight"]
+            dfDecSkipBias = model.weights["df_dec.df_skip.bias"]
+            dfDecOutWeight = Self.requireWeight(model, key: "df_dec.df_out.0.weight")
+            dfDecOutBias = model.weights["df_dec.df_out.0.bias"]
+            encEmbGRU = Self.buildStreamGRU(model: model, prefix: "enc.emb_gru")
+            erbDecEmbGRU = Self.buildStreamGRU(model: model, prefix: "erb_dec.emb_gru")
+            dfDecGRU = Self.buildStreamGRU(model: model, prefix: "df_dec.df_gru")
+            encErbConv0 = Self.buildStreamConvLayer(
                 model: model,
                 prefix: "enc.erb_conv0",
                 main: 1,
                 pointwise: nil,
                 bn: 2,
-                fstride: 1
+                fstride: model.config.encoderErbStrides[0]
             )
-            self.encErbConv1 = Self.buildStreamConvLayer(
+            encErbConv1 = Self.buildStreamConvLayer(
                 model: model,
                 prefix: "enc.erb_conv1",
                 main: 0,
                 pointwise: 1,
                 bn: 2,
-                fstride: 2
+                fstride: model.config.encoderErbStrides[1]
             )
-            self.encErbConv2 = Self.buildStreamConvLayer(
+            encErbConv2 = Self.buildStreamConvLayer(
                 model: model,
                 prefix: "enc.erb_conv2",
                 main: 0,
                 pointwise: 1,
                 bn: 2,
-                fstride: 2
+                fstride: model.config.encoderErbStrides[2]
             )
-            self.encErbConv3 = Self.buildStreamConvLayer(
+            encErbConv3 = Self.buildStreamConvLayer(
                 model: model,
                 prefix: "enc.erb_conv3",
                 main: 0,
                 pointwise: 1,
                 bn: 2,
-                fstride: 1
+                fstride: model.config.encoderErbStrides[3]
             )
-            self.encDfConv0 = Self.buildStreamConvLayer(
+            encDfConv0 = Self.buildStreamConvLayer(
                 model: model,
                 prefix: "enc.df_conv0",
                 main: 1,
@@ -238,7 +309,7 @@ extension DeepFilterNetModel {
                 bn: 3,
                 fstride: 1
             )
-            self.encDfConv1 = Self.buildStreamConvLayer(
+            encDfConv1 = Self.buildStreamConvLayer(
                 model: model,
                 prefix: "enc.df_conv1",
                 main: 0,
@@ -246,81 +317,137 @@ extension DeepFilterNetModel {
                 bn: 2,
                 fstride: 2
             )
+            if model.isDPDFNet {
+                dprnnErbBlocks = Self.buildStreamDPRNN(
+                    model: model,
+                    prefix: "enc.dprnn_erb"
+                )
+                dprnnDfBlocks = Self.buildStreamDPRNN(
+                    model: model,
+                    prefix: "enc.dprnn_df"
+                )
+                dprnnErbPackedWeights = Self.packStreamDPRNNWeights(dprnnErbBlocks)
+                dprnnDfPackedWeights = Self.packStreamDPRNNWeights(dprnnDfBlocks)
+                dprnnErbCPUState = Array(
+                    repeating: Array(repeating: 0, count: model.config.dprnnErbBins * model.config.convCh),
+                    count: model.config.dprnnNumBlocks
+                )
+                dprnnDfCPUState = Array(
+                    repeating: Array(repeating: 0, count: model.config.dprnnDfBins * model.config.convCh),
+                    count: model.config.dprnnNumBlocks
+                )
+            } else {
+                dprnnErbBlocks = []
+                dprnnDfBlocks = []
+                dprnnErbPackedWeights = nil
+                dprnnDfPackedWeights = nil
+                dprnnErbCPUState = []
+                dprnnDfCPUState = []
+            }
+            dprnnErbPackedState = nil
+            dprnnDfPackedState = nil
 
-            self.analysisMem = MLXArray.zeros([analysisMemCount], type: Float.self)
-            self.synthMem = MLXArray.zeros([synthMemCount], type: Float.self)
-            self.erbState = MLXArray(Self.linspace(start: -60.0, end: -90.0, count: model.config.nbErb))
-            self.dfState = MLXArray(Self.linspace(start: 0.001, end: 0.0001, count: model.config.nbDf))
-            self.rings = DeepFilterNetStreamingRings(
+            analysisMem = MLXArray.zeros([analysisMemCount], type: Float.self)
+            synthMem = MLXArray.zeros([synthMemCount], type: Float.self)
+            erbState = MLXArray(
+                model.config.magnitudeNormInit?.count == model.config.nbErb
+                    ? model.config.magnitudeNormInit!
+                    : Self.linspace(start: -60.0, end: -90.0, count: model.config.nbErb)
+            )
+            dfState = MLXArray(
+                model.config.specNormInit?.count == model.config.nbDf
+                    ? model.config.specNormInit!
+                    : Self.linspace(start: 0.001, end: 0.0001, count: model.config.nbDf)
+            )
+            rings = DeepFilterNetStreamingRings(
                 spec: TensorRingBuffer(capacity: specRingCapacity, initial: zeroSpecFrame),
                 specLow: TensorRingBuffer(capacity: specRingCapacity, initial: zeroSpecLowFrameInference),
                 encErb: TensorRingBuffer(capacity: 3, initial: zeroEncErbFrame),
                 encDf: TensorRingBuffer(capacity: 3, initial: zeroEncDfFrame),
                 dfConvp: TensorRingBuffer(capacity: max(1, dfConvpKernelSizeT), initial: zeroDfConvpFrame)
             )
-            self.encErbSeqState = Self.repeatedSequence(frame: self.zeroEncErbFrame, count: 3)
-            self.encDfSeqState = Self.repeatedSequence(frame: self.zeroEncDfFrame, count: 3)
-            self.dfConvpSeqState = Self.repeatedSequence(frame: self.zeroDfConvpFrame, count: self.dfConvpKernelSizeT)
+            dpdfMaskedSpecRing = TensorRingBuffer(
+                capacity: max(1, model.config.dfOrder),
+                initial: zeroDPDFMaskedSpecFrame
+            )
+            dpdfCoefsRing = TensorRingBuffer(
+                capacity: max(1, model.config.dfLookahead + 1),
+                initial: zeroDPDFCoefsFrame
+            )
+            encErbSeqState = Self.repeatedSequence(frame: zeroEncErbFrame, count: 3)
+            encDfSeqState = Self.repeatedSequence(frame: zeroEncDfFrame, count: 3)
+            dfConvpSeqState = Self.repeatedSequence(frame: zeroDfConvpFrame, count: dfConvpKernelSizeT)
             if model.performanceConfig.preferCompiledGraphs {
-                if let erbFB = self.erbFBFrame {
-                    self.compiledAnalysisFeatureStep = Self.buildCompiledAnalysisFeatureStep(
-                        analysisMemCount: self.analysisMemCount,
-                        hopSize: self.hopSize,
-                        vorbisWindow: self.vorbisWindow,
-                        wnormArray: self.wnormArray,
+                if let erbFB = erbFBFrame {
+                    compiledAnalysisFeatureStep = Self.buildCompiledAnalysisFeatureStep(
+                        analysisMemCount: analysisMemCount,
+                        hopSize: hopSize,
+                        vorbisWindow: vorbisWindow,
+                        wnormArray: wnormArray,
                         nbDf: model.config.nbDf,
                         erbFBFrame: erbFB,
-                        tenArray: self.tenArray,
-                        epsEnergy: self.epsEnergy,
-                        oneMinusAlphaArray: self.oneMinusAlphaArray,
-                        alphaArray: self.alphaArray,
-                        fortyArray: self.fortyArray,
-                        epsNorm: self.epsNorm
+                        tenArray: tenArray,
+                        epsEnergy: epsEnergy,
+                        oneMinusAlphaArray: oneMinusAlphaArray,
+                        alphaArray: alphaArray,
+                        fortyArray: fortyArray,
+                        epsNorm: epsNorm
                     )
-                    self.compiledAnalysisStep = nil
-                    self.compiledFeatureStep = Self.buildCompiledFeatureStep(
+                    compiledAnalysisStep = nil
+                    compiledFeatureStep = Self.buildCompiledFeatureStep(
                         nbDf: model.config.nbDf,
                         erbFBFrame: erbFB,
-                        tenArray: self.tenArray,
-                        epsEnergy: self.epsEnergy,
-                        oneMinusAlphaArray: self.oneMinusAlphaArray,
-                        alphaArray: self.alphaArray,
-                        fortyArray: self.fortyArray,
-                        epsNorm: self.epsNorm
+                        tenArray: tenArray,
+                        epsEnergy: epsEnergy,
+                        oneMinusAlphaArray: oneMinusAlphaArray,
+                        alphaArray: alphaArray,
+                        fortyArray: fortyArray,
+                        epsNorm: epsNorm
                     )
                 } else {
-                    self.compiledAnalysisFeatureStep = nil
-                    self.compiledAnalysisStep = Self.buildCompiledAnalysisStep(
-                        analysisMemCount: self.analysisMemCount,
-                        hopSize: self.hopSize,
-                        vorbisWindow: self.vorbisWindow,
-                        wnormArray: self.wnormArray
+                    compiledAnalysisFeatureStep = nil
+                    compiledAnalysisStep = Self.buildCompiledAnalysisStep(
+                        analysisMemCount: analysisMemCount,
+                        hopSize: hopSize,
+                        vorbisWindow: vorbisWindow,
+                        wnormArray: wnormArray
                     )
-                    self.compiledFeatureStep = nil
+                    compiledFeatureStep = nil
                 }
-                self.compiledSynthesisStep = Self.buildCompiledSynthesisStep(
-                    hopSize: self.hopSize,
-                    fftSize: self.fftSize,
-                    synthMemCount: self.synthMemCount,
+                compiledSynthesisStep = Self.buildCompiledSynthesisStep(
+                    hopSize: hopSize,
+                    fftSize: fftSize,
+                    synthMemCount: synthMemCount,
                     complexJ: model.j,
-                    fftScaleArray: self.fftScaleArray,
-                    vorbisWindow: self.vorbisWindow
+                    fftScaleArray: fftScaleArray,
+                    vorbisWindow: vorbisWindow
                 )
-                self.compiledStreamErbDecoderStep = Self.buildCompiledStreamErbDecoderStep(model: model)
-                self.compiledStreamDfConvpStep = Self.buildCompiledStreamDfConvpStep(model: model)
-                self.compiledStreamInferAssignStep = Self.buildCompiledStreamInferAssignStep(
+                compiledStreamDPDFEncoderStep = model.isDPDFNet
+                    ? Self.buildCompiledStreamDPDFEncoderStep(
+                        erb0: encErbConv0,
+                        erb1: encErbConv1,
+                        erb2: encErbConv2,
+                        erb3: encErbConv3,
+                        df0: encDfConv0,
+                        df1: encDfConv1
+                    )
+                    : nil
+                compiledStreamErbDecoderStep = Self.buildCompiledStreamErbDecoderStep(model: model)
+                compiledStreamDfConvpStep = Self.buildCompiledStreamDfConvpStep(model: model)
+                compiledStreamInferAssignStep = Self.buildCompiledStreamInferAssignStep(
                     nbDf: model.config.nbDf,
                     dfOrder: model.config.dfOrder,
                     encConcat: model.config.encConcat
                 )
             } else {
-                self.compiledAnalysisFeatureStep = nil
-                self.compiledAnalysisStep = nil
-                self.compiledFeatureStep = nil
-                self.compiledSynthesisStep = nil
-                self.compiledStreamErbDecoderStep = nil
-                self.compiledStreamDfConvpStep = nil
-                self.compiledStreamInferAssignStep = nil
+                compiledAnalysisFeatureStep = nil
+                compiledAnalysisStep = nil
+                compiledFeatureStep = nil
+                compiledSynthesisStep = nil
+                compiledStreamDPDFEncoderStep = nil
+                compiledStreamErbDecoderStep = nil
+                compiledStreamDfConvpStep = nil
+                compiledStreamInferAssignStep = nil
             }
         }
 
@@ -347,12 +474,12 @@ extension DeepFilterNetModel {
                 } else if analysisMemCount > hopSize {
                     let split = analysisMemCount - hopSize
                     let rotated = MLX.concatenated([
-                        analysisMem[hopSize..<analysisMemCount],
-                        analysisMem[0..<hopSize],
+                        analysisMem[hopSize ..< analysisMemCount],
+                        analysisMem[0 ..< hopSize],
                     ], axis: 0)
-                    nextAnalysisMem = MLX.concatenated([rotated[0..<split], hop], axis: 0)
+                    nextAnalysisMem = MLX.concatenated([rotated[0 ..< split], hop], axis: 0)
                 } else {
-                    nextAnalysisMem = hop[(hopSize - analysisMemCount)..<hopSize]
+                    nextAnalysisMem = hop[(hopSize - analysisMemCount) ..< hopSize]
                 }
                 return [spec, nextAnalysisMem]
             }
@@ -391,12 +518,12 @@ extension DeepFilterNetModel {
                 } else if analysisMemCount > hopSize {
                     let split = analysisMemCount - hopSize
                     let rotated = MLX.concatenated([
-                        analysisMem[hopSize..<analysisMemCount],
-                        analysisMem[0..<hopSize],
+                        analysisMem[hopSize ..< analysisMemCount],
+                        analysisMem[0 ..< hopSize],
                     ], axis: 0)
-                    nextAnalysisMem = MLX.concatenated([rotated[0..<split], hop], axis: 0)
+                    nextAnalysisMem = MLX.concatenated([rotated[0 ..< split], hop], axis: 0)
                 } else {
-                    nextAnalysisMem = hop[(hopSize - analysisMemCount)..<hopSize]
+                    nextAnalysisMem = hop[(hopSize - analysisMemCount) ..< hopSize]
                 }
 
                 let re = spec[0..., 0]
@@ -407,8 +534,8 @@ extension DeepFilterNetModel {
                 let nextErbState = erbDB * oneMinusAlphaArray + erbState * alphaArray
                 let featErb = (erbDB - nextErbState) / fortyArray
 
-                let dfRe = re[0..<nbDf]
-                let dfIm = im[0..<nbDf]
+                let dfRe = re[0 ..< nbDf]
+                let dfIm = im[0 ..< nbDf]
                 let mag = MLX.sqrt(dfRe.square() + dfIm.square())
                 let nextDfState = mag * oneMinusAlphaArray + dfState * alphaArray
                 let denom = MLX.sqrt(MLX.maximum(nextDfState, epsNorm))
@@ -452,8 +579,8 @@ extension DeepFilterNetModel {
                 let nextErbState = erbDB * oneMinusAlphaArray + erbState * alphaArray
                 let featErb = (erbDB - nextErbState) / fortyArray
 
-                let dfRe = re[0..<nbDf]
-                let dfIm = im[0..<nbDf]
+                let dfRe = re[0 ..< nbDf]
+                let dfIm = im[0 ..< nbDf]
                 let mag = MLX.sqrt(dfRe.square() + dfIm.square())
                 let nextDfState = mag * oneMinusAlphaArray + dfState * alphaArray
                 let denom = MLX.sqrt(MLX.maximum(nextDfState, epsNorm))
@@ -490,24 +617,24 @@ extension DeepFilterNetModel {
                 time = time * fftScaleArray
                 time = time * vorbisWindow
 
-                let out = time[0..<hopSize] + synthMem[0..<hopSize]
+                let out = time[0 ..< hopSize] + synthMem[0 ..< hopSize]
 
                 let nextSynthMem: MLXArray
                 if synthMemCount <= 0 {
                     nextSynthMem = MLXArray.zeros([0], type: Float.self)
                 } else {
-                    let xSecond = time[hopSize..<fftSize]
+                    let xSecond = time[hopSize ..< fftSize]
                     if synthMemCount > hopSize {
                         let split = synthMemCount - hopSize
                         let rotated = MLX.concatenated([
-                            synthMem[hopSize..<synthMemCount],
-                            synthMem[0..<hopSize],
+                            synthMem[hopSize ..< synthMemCount],
+                            synthMem[0 ..< hopSize],
                         ], axis: 0)
-                        let sFirst = rotated[0..<split] + xSecond[0..<split]
-                        let sSecond = xSecond[split..<(split + hopSize)]
+                        let sFirst = rotated[0 ..< split] + xSecond[0 ..< split]
+                        let sSecond = xSecond[split ..< (split + hopSize)]
                         nextSynthMem = MLX.concatenated([sFirst, sSecond], axis: 0)
                     } else {
-                        nextSynthMem = xSecond[0..<synthMemCount]
+                        nextSynthMem = xSecond[0 ..< synthMemCount]
                     }
                 }
                 return [out, nextSynthMem]
@@ -601,6 +728,50 @@ extension DeepFilterNetModel {
             }
         }
 
+        static func buildCompiledStreamDPDFEncoderStep(
+            erb0: StreamConvLayer,
+            erb1: StreamConvLayer,
+            erb2: StreamConvLayer,
+            erb3: StreamConvLayer,
+            df0: StreamConvLayer,
+            df1: StreamConvLayer
+        ) -> @Sendable ([MLXArray]) -> [MLXArray] {
+            compile(shapeless: false) { inputs in
+                let e0 = streamConvLastNHWC(inputs[0], layer: erb0)
+                let e1 = streamConvLastNHWC(e0, layer: erb1)
+                let e2 = streamConvLastNHWC(e1, layer: erb2)
+                let e3 = streamConvLastNHWC(e2, layer: erb3)
+                let c0 = streamConvLastNHWC(inputs[1], layer: df0)
+                let c1 = streamConvLastNHWC(c0, layer: df1)
+                return [e0, e1, e2, e3, c0, c1]
+            }
+        }
+
+        static func streamConvLastNHWC(
+            _ input: MLXArray,
+            layer: StreamConvLayer
+        ) -> MLXArray {
+            var y = DeepFilterNetModel.conv2dNHWC(
+                input,
+                weightOHWI: layer.mainWeightOHWI,
+                bias: nil,
+                fstride: layer.fstride,
+                lookahead: 0
+            )
+            if let pointwiseWeightOHWI = layer.pointwiseWeightOHWI {
+                y = DeepFilterNetModel.conv2dNHWC(
+                    y,
+                    weightOHWI: pointwiseWeightOHWI,
+                    bias: nil,
+                    fstride: 1,
+                    lookahead: 0
+                )
+            }
+            y = relu(y * layer.bnScaleNHWC + layer.bnBiasNHWC)
+            let t = y.shape[1]
+            return y[0..., (t - 1) ..< t, 0..., 0...]
+        }
+
         static func buildCompiledStreamDfConvpStep(
             model: DeepFilterNetModel
         ) -> (@Sendable ([MLXArray]) -> [MLXArray])? {
@@ -619,7 +790,7 @@ extension DeepFilterNetModel {
                 c0p = DeepFilterNetModel.conv2dNHWC(c0p, weightOHWI: conv2, bias: nil, fstride: 1, lookahead: 0)
                 c0p = relu(c0p * bnScaleNHWC + bnBiasNHWC)
                 let t = c0p.shape[1]
-                return [c0p[0..., (t - 1)..<t, 0..., 0...]]
+                return [c0p[0..., (t - 1) ..< t, 0..., 0...]]
             }
         }
 
@@ -636,7 +807,7 @@ extension DeepFilterNetModel {
 
                 let coef = dfCoefsPacked
                     .reshaped([1, 1, nbDf, dfOrder, 2])
-                    .transposed(0, 3, 1, 2, 4)[0, 0..., 0, 0..<nbDf, 0...]
+                    .transposed(0, 3, 1, 2, 4)[0, 0..., 0, 0 ..< nbDf, 0...]
 
                 let sr = specLow[0..., 0..., 0]
                 let si = specLow[0..., 0..., 1]
@@ -657,7 +828,7 @@ extension DeepFilterNetModel {
                 } else {
                     let highUnmasked = spec[0..., 0..., 0..., nbDf..., 0...]
                     let specDf = MLX.concatenated([low, highUnmasked], axis: 3)
-                    let lowAssigned = specDf[0..., 0..., 0..., 0..<nbDf, 0...]
+                    let lowAssigned = specDf[0..., 0..., 0..., 0 ..< nbDf, 0...]
                     let highMasked = specMasked[0..., 0..., 0..., nbDf..., 0...]
                     out = MLX.concatenated([lowAssigned, highMasked], axis: 3)
                 }
@@ -674,7 +845,9 @@ extension DeepFilterNetModel {
 
         static func buildStreamGRU(model: DeepFilterNetModel, prefix: String) -> StreamGRU {
             let linearIn = requireWeight(model, key: "\(prefix).linear_in.0.weight")
+            let linearInBias = model.weights["\(prefix).linear_in.0.bias"]
             let linearOut = model.weights["\(prefix).linear_out.0.weight"]
+            let linearOutBias = model.weights["\(prefix).linear_out.0.bias"]
 
             var layers = [StreamGRULayer]()
             var layer = 0
@@ -689,7 +862,13 @@ extension DeepFilterNetModel {
                 layer += 1
             }
 
-            return StreamGRU(linearInWeight: linearIn, layers: layers, linearOutWeight: linearOut)
+            return StreamGRU(
+                linearInWeight: linearIn,
+                linearInBias: linearInBias,
+                layers: layers,
+                linearOutWeight: linearOut,
+                linearOutBias: linearOutBias
+            )
         }
 
         static func convWeightOHWI(model: DeepFilterNetModel, key: String) -> MLXArray {
@@ -740,10 +919,28 @@ extension DeepFilterNetModel {
             pendingSamples = MLXArray.zeros([0], type: Float.self)
             analysisMem = MLXArray.zeros([analysisMemCount], type: Float.self)
             synthMem = MLXArray.zeros([synthMemCount], type: Float.self)
-            erbState = MLXArray(Self.linspace(start: -60.0, end: -90.0, count: nbErb))
-            dfState = MLXArray(Self.linspace(start: 0.001, end: 0.0001, count: nbDf))
+            erbState = MLXArray(
+                model.config.magnitudeNormInit?.count == nbErb
+                    ? model.config.magnitudeNormInit!
+                    : Self.linspace(start: -60.0, end: -90.0, count: nbErb)
+            )
+            dfState = MLXArray(
+                model.config.specNormInit?.count == nbDf
+                    ? model.config.specNormInit!
+                    : Self.linspace(start: 0.001, end: 0.0001, count: nbDf)
+            )
             rings.reset()
+            dpdfMaskedSpecRing.reset()
+            dpdfCoefsRing.reset()
             recurrentState.reset()
+            dprnnErbPackedState = nil
+            dprnnDfPackedState = nil
+            for index in dprnnErbCPUState.indices {
+                dprnnErbCPUState[index] = Array(repeating: 0, count: dprnnErbCPUState[index].count)
+            }
+            for index in dprnnDfCPUState.indices {
+                dprnnDfCPUState[index] = Array(repeating: 0, count: dprnnDfCPUState[index].count)
+            }
             encErbSeqState = Self.repeatedSequence(frame: zeroEncErbFrame, count: 3)
             encDfSeqState = Self.repeatedSequence(frame: zeroEncDfFrame, count: 3)
             dfConvpSeqState = Self.repeatedSequence(frame: zeroDfConvpFrame, count: dfConvpKernelSizeT)
@@ -754,6 +951,9 @@ extension DeepFilterNetModel {
             profFeaturesSeconds = 0.0
             profInferSeconds = 0.0
             profInferEncodeSeconds = 0.0
+            profInferEncoderConvSeconds = 0.0
+            profInferDPRNNSeconds = 0.0
+            profInferProjectionSeconds = 0.0
             profInferEmbSeconds = 0.0
             profInferErbSeconds = 0.0
             profInferDfSeconds = 0.0
@@ -769,11 +969,11 @@ extension DeepFilterNetModel {
             if !isLast, pendingSamples.shape[0] == 0, chunkF32.shape[0] == hopSize {
                 if var out = try processHop(chunkF32) {
                     if config.compensateDelay {
-                        let totalDelay = fftSize - hopSize
+                        let totalDelay = outputDelaySamples
                         if delayDropped < totalDelay {
                             let toDrop = min(totalDelay - delayDropped, out.shape[0])
                             if toDrop > 0 {
-                                out = out[toDrop..<out.shape[0]]
+                                out = out[toDrop ..< out.shape[0]]
                                 delayDropped += toDrop
                             }
                         }
@@ -792,16 +992,16 @@ extension DeepFilterNetModel {
 
             var outs = [MLXArray]()
             while pendingSamples.shape[0] >= hopSize {
-                let hop = pendingSamples[0..<hopSize]
-                pendingSamples = pendingSamples[hopSize..<pendingSamples.shape[0]]
+                let hop = pendingSamples[0 ..< hopSize]
+                pendingSamples = pendingSamples[hopSize ..< pendingSamples.shape[0]]
                 if let out = try processHop(hop) {
                     outs.append(out)
                 }
             }
 
             if isLast {
-                if config.padEndFrames > 0 {
-                    let pad = MLXArray.zeros([config.padEndFrames * hopSize], type: Float.self)
+                if endPaddingFrames > 0 {
+                    let pad = MLXArray.zeros([endPaddingFrames * hopSize], type: Float.self)
                     if pendingSamples.shape[0] == 0 {
                         pendingSamples = pad
                     } else {
@@ -809,8 +1009,8 @@ extension DeepFilterNetModel {
                     }
                 }
                 while pendingSamples.shape[0] >= hopSize {
-                    let hop = pendingSamples[0..<hopSize]
-                    pendingSamples = pendingSamples[hopSize..<pendingSamples.shape[0]]
+                    let hop = pendingSamples[0 ..< hopSize]
+                    pendingSamples = pendingSamples[hopSize ..< pendingSamples.shape[0]]
                     if let out = try processHop(hop) {
                         outs.append(out)
                     }
@@ -827,11 +1027,11 @@ extension DeepFilterNetModel {
             }
 
             if config.compensateDelay {
-                let totalDelay = fftSize - hopSize
+                let totalDelay = outputDelaySamples
                 if delayDropped < totalDelay {
                     let toDrop = min(totalDelay - delayDropped, y.shape[0])
                     if toDrop > 0 {
-                        y = y[toDrop..<y.shape[0]]
+                        y = y[toDrop ..< y.shape[0]]
                         delayDropped += toDrop
                     }
                 }
@@ -866,20 +1066,26 @@ extension DeepFilterNetModel {
                 guard total > 0 else { return 0.0 }
                 return (v / total) * 100.0
             }
-            return String(
+            let usesNHWCDPRNN = model.isDPDFNet
+                && model.performanceConfig.enableMetalFusedDPDFDPRNN
+            let layout = usesNHWCDPRNN || compiledStreamErbDecoderStep != nil ? "NHWC" : "BCHW"
+            return "  encoder layout: \(layout)\n" + String(
                 format:
-                    """
-                    Stream profile: hops=%d total=%.3fs perHop=%.3fms
-                      analysis:    %.3fs (%.1f%%)
-                      features:    %.3fs (%.1f%%)
-                      infer:       %.3fs (%.1f%%)
-                        infer.enc: %.3fs (%.1f%% infer)
-                        infer.emb: %.3fs (%.1f%% infer)
-                        infer.erb: %.3fs (%.1f%% infer)
-                        infer.df:  %.3fs (%.1f%% infer)
-                      synthesis:   %.3fs (%.1f%%)
-                      materialize: %.3fs (%.1f%%)
-                    """,
+                """
+                Stream profile: hops=%d total=%.3fs perHop=%.3fms
+                  analysis:    %.3fs (%.1f%%)
+                  features:    %.3fs (%.1f%%)
+                  infer:       %.3fs (%.1f%%)
+                    infer.enc: %.3fs (%.1f%% infer)
+                      conv:    %.3fs (%.1f%% infer)
+                      dprnn:   %.3fs (%.1f%% infer)
+                      project: %.3fs (%.1f%% infer)
+                    infer.emb: %.3fs (%.1f%% infer)
+                    infer.erb: %.3fs (%.1f%% infer)
+                    infer.df:  %.3fs (%.1f%% infer)
+                  synthesis:   %.3fs (%.1f%%)
+                  materialize: %.3fs (%.1f%%)
+                """,
                 profHopCount,
                 total,
                 perHopMs,
@@ -887,6 +1093,9 @@ extension DeepFilterNetModel {
                 profFeaturesSeconds, pct(profFeaturesSeconds),
                 profInferSeconds, pct(profInferSeconds),
                 profInferEncodeSeconds, profInferSeconds > 0 ? (profInferEncodeSeconds / profInferSeconds) * 100.0 : 0.0,
+                profInferEncoderConvSeconds, profInferSeconds > 0 ? (profInferEncoderConvSeconds / profInferSeconds) * 100.0 : 0.0,
+                profInferDPRNNSeconds, profInferSeconds > 0 ? (profInferDPRNNSeconds / profInferSeconds) * 100.0 : 0.0,
+                profInferProjectionSeconds, profInferSeconds > 0 ? (profInferProjectionSeconds / profInferSeconds) * 100.0 : 0.0,
                 profInferEmbSeconds, profInferSeconds > 0 ? (profInferEmbSeconds / profInferSeconds) * 100.0 : 0.0,
                 profInferErbSeconds, profInferSeconds > 0 ? (profInferErbSeconds / profInferSeconds) * 100.0 : 0.0,
                 profInferDfSeconds, profInferSeconds > 0 ? (profInferDfSeconds / profInferSeconds) * 100.0 : 0.0,
@@ -933,7 +1142,7 @@ extension DeepFilterNetModel {
                 // Combined path; attribute to analysis bucket for continuity.
                 profAnalysisSeconds += dt
             }
-            let specLowFrameRaw = spec[0..<nbDf, 0...]
+            let specLowFrameRaw = spec[0 ..< nbDf, 0...]
             let specLowFrame = specLowFrameRaw.dtype == inferenceDType
                 ? specLowFrameRaw
                 : specLowFrameRaw.asType(inferenceDType)
@@ -944,10 +1153,11 @@ extension DeepFilterNetModel {
             encErbSeqState = Self.appendTimeFrame(encErbSeqState, frame: featErbFrame)
             encDfSeqState = Self.appendTimeFrame(encDfSeqState, frame: featDfFrame)
 
-            if rings.spec.totalWritten <= convLookahead {
+            let effectiveConvLookahead = model.isDPDFNet ? 0 : convLookahead
+            if rings.spec.totalWritten <= effectiveConvLookahead {
                 return nil
             }
-            let targetFrameIndex = rings.spec.totalWritten - 1 - convLookahead
+            let targetFrameIndex = rings.spec.totalWritten - 1 - effectiveConvLookahead
             guard let specT = rings.spec.get(absoluteIndex: targetFrameIndex) else {
                 return nil
             }
@@ -1017,7 +1227,7 @@ extension DeepFilterNetModel {
             time = time * fftScaleArray
             time = time * vorbisWindow
 
-            let out = time[0..<hopSize] + synthMem[0..<hopSize]
+            let out = time[0 ..< hopSize] + synthMem[0 ..< hopSize]
             updateSynthesisMemory(with: time)
             return out
         }
@@ -1027,29 +1237,29 @@ extension DeepFilterNetModel {
             if analysisMemCount > hopSize {
                 let split = analysisMemCount - hopSize
                 let rotated = MLX.concatenated([
-                    analysisMem[hopSize..<analysisMemCount],
-                    analysisMem[0..<hopSize],
+                    analysisMem[hopSize ..< analysisMemCount],
+                    analysisMem[0 ..< hopSize],
                 ], axis: 0)
-                analysisMem = MLX.concatenated([rotated[0..<split], hop], axis: 0)
+                analysisMem = MLX.concatenated([rotated[0 ..< split], hop], axis: 0)
             } else {
-                analysisMem = hop[(hopSize - analysisMemCount)..<hopSize]
+                analysisMem = hop[(hopSize - analysisMemCount) ..< hopSize]
             }
         }
 
         func updateSynthesisMemory(with time: MLXArray) {
             guard synthMemCount > 0 else { return }
-            let xSecond = time[hopSize..<fftSize]
+            let xSecond = time[hopSize ..< fftSize]
             if synthMemCount > hopSize {
                 let split = synthMemCount - hopSize
                 let rotated = MLX.concatenated([
-                    synthMem[hopSize..<synthMemCount],
-                    synthMem[0..<hopSize],
+                    synthMem[hopSize ..< synthMemCount],
+                    synthMem[0 ..< hopSize],
                 ], axis: 0)
-                let sFirst = rotated[0..<split] + xSecond[0..<split]
-                let sSecond = xSecond[split..<(split + hopSize)]
+                let sFirst = rotated[0 ..< split] + xSecond[0 ..< split]
+                let sSecond = xSecond[split ..< (split + hopSize)]
                 synthMem = MLX.concatenated([sFirst, sSecond], axis: 0)
             } else {
-                synthMem = xSecond[0..<synthMemCount]
+                synthMem = xSecond[0 ..< synthMemCount]
             }
         }
 
@@ -1066,7 +1276,9 @@ extension DeepFilterNetModel {
             let magSq = re.square() + im.square()
 
             let erb: MLXArray
-            if let erbFBFrame {
+            if model.config.featureType == "magnitude_48khz_hr" {
+                erb = MLX.sqrt(magSq)
+            } else if let erbFBFrame {
                 erb = MLX.matmul(magSq.expandedDimensions(axis: 0), erbFBFrame).squeezed()
             } else {
                 var erbBands = [MLXArray]()
@@ -1075,7 +1287,7 @@ extension DeepFilterNetModel {
                 for width in model.erbBandWidths {
                     let stop = min(start + width, freqBins)
                     if stop > start {
-                        erbBands.append(MLX.mean(magSq[start..<stop], axis: 0))
+                        erbBands.append(MLX.mean(magSq[start ..< stop], axis: 0))
                     } else {
                         erbBands.append(MLXArray.zeros([1], type: Float.self).squeezed())
                     }
@@ -1087,8 +1299,8 @@ extension DeepFilterNetModel {
             erbState = erbDB * oneMinusAlphaArray + erbState * alphaArray
             let featErb = (erbDB - erbState) / fortyArray
 
-            let dfRe = re[0..<nbDf]
-            let dfIm = im[0..<nbDf]
+            let dfRe = re[0 ..< nbDf]
+            let dfIm = im[0 ..< nbDf]
             let mag = MLX.sqrt(dfRe.square() + dfIm.square())
             dfState = mag * oneMinusAlphaArray + dfState * alphaArray
             let denom = MLX.sqrt(MLX.maximum(dfState, epsNorm))
@@ -1118,7 +1330,9 @@ extension DeepFilterNetModel {
                 .expandedDimensions(axis: 0)
                 .asType(inferenceDType)
 
-            let useCompiledNHWCEncode = compiledStreamErbDecoderStep != nil
+            let useCompiledNHWCEncode = (model.isDPDFNet
+                && model.performanceConfig.enableMetalFusedDPDFDPRNN)
+                || compiledStreamErbDecoderStep != nil
             let e0: MLXArray
             let e1: MLXArray
             let e2: MLXArray
@@ -1126,25 +1340,92 @@ extension DeepFilterNetModel {
             let c0: MLXArray
             let c1: MLXArray
             var emb: MLXArray
+            var tProjection0 = 0.0
             if useCompiledNHWCEncode {
-                let encErbSeqNHWC = encErbSeqState.transposed(0, 2, 3, 1)
+                let erbSequence = model.config.featureType == "magnitude_48khz_hr"
+                    ? encErbSeqState[0..., 0..., 0..., 0..<(freqBins - 1)]
+                    : encErbSeqState
+                let encErbSeqNHWC = erbSequence.transposed(0, 2, 3, 1)
                 let encDfSeqNHWC = encDfSeqState.transposed(0, 2, 3, 1)
 
-                e0 = applyConvLastNHWC(input: encErbSeqNHWC, layer: encErbConv0)
-                e1 = applyConvLastNHWC(input: e0, layer: encErbConv1)
-                e2 = applyConvLastNHWC(input: e1, layer: encErbConv2)
-                e3 = applyConvLastNHWC(input: e2, layer: encErbConv3)
+                if let compiledStreamDPDFEncoderStep {
+                    let encoded = compiledStreamDPDFEncoderStep([encErbSeqNHWC, encDfSeqNHWC])
+                    e0 = encoded[0]
+                    e1 = encoded[1]
+                    e2 = encoded[2]
+                    e3 = encoded[3]
+                    c0 = encoded[4]
+                    c1 = encoded[5]
+                } else {
+                    e0 = applyConvLastNHWC(input: encErbSeqNHWC, layer: encErbConv0)
+                    e1 = applyConvLastNHWC(input: e0, layer: encErbConv1)
+                    e2 = applyConvLastNHWC(input: e1, layer: encErbConv2)
+                    e3 = applyConvLastNHWC(input: e2, layer: encErbConv3)
 
-                c0 = applyConvLastNHWC(input: encDfSeqNHWC, layer: encDfConv0)
-                c1 = applyConvLastNHWC(input: c0, layer: encDfConv1)
+                    c0 = applyConvLastNHWC(input: encDfSeqNHWC, layer: encDfConv0)
+                    c1 = applyConvLastNHWC(input: c0, layer: encDfConv1)
+                }
+                if enableProfiling, profilingForceEvalPerStage {
+                    eval(e3, c1)
+                }
+                if enableProfiling {
+                    profInferEncoderConvSeconds += CFAbsoluteTimeGetCurrent() - tEncode0
+                }
 
-                var cemb = c1.reshaped([1, 1, -1])
-                cemb = relu(model.groupedLinear(cemb, weight: encDfFcEmbWeight))
+                let tDPRNN0 = enableProfiling ? CFAbsoluteTimeGetCurrent() : 0
+                let pairedDPRNN = model.isDPDFNet
+                    ? applyDPRNNPairFused(
+                        erbInput: e3,
+                        dfInput: c1,
+                        inputsAreNHWC: true
+                    )
+                    : nil
+                let e3Embedding = pairedDPRNN?.erb
+                    ?? (model.isDPDFNet ? applyDPRNNStepSelected(
+                        e3.transposed(0, 3, 1, 2),
+                        blocks: dprnnErbBlocks,
+                        packedWeights: dprnnErbPackedWeights,
+                        packedState: &dprnnErbPackedState,
+                        cpuState: &dprnnErbCPUState,
+                        mlxState: &recurrentState.dprnnErbInter
+                    ).transposed(0, 2, 3, 1) : e3)
+                let c1Embedding = pairedDPRNN?.df
+                    ?? (model.isDPDFNet ? applyDPRNNStepSelected(
+                        c1.transposed(0, 3, 1, 2),
+                        blocks: dprnnDfBlocks,
+                        packedWeights: dprnnDfPackedWeights,
+                        packedState: &dprnnDfPackedState,
+                        cpuState: &dprnnDfCPUState,
+                        mlxState: &recurrentState.dprnnDfInter
+                    ).transposed(0, 2, 3, 1) : c1)
+                if enableProfiling, profilingForceEvalPerStage {
+                    eval(e3Embedding, c1Embedding)
+                }
+                if enableProfiling {
+                    profInferDPRNNSeconds += CFAbsoluteTimeGetCurrent() - tDPRNN0
+                    tProjection0 = CFAbsoluteTimeGetCurrent()
+                }
 
-                emb = e3.reshaped([1, 1, -1])
+                var cemb = c1Embedding.reshaped([1, 1, -1])
+                cemb = relu(model.groupedLinear(
+                    cemb,
+                    weight: encDfFcEmbWeight,
+                    bias: encDfFcEmbBias
+                ))
+
+                emb = e3Embedding.reshaped([1, 1, -1])
+                if let encErbFcEmbWeight {
+                    emb = relu(model.groupedLinear(
+                        emb,
+                        weight: encErbFcEmbWeight,
+                        bias: encErbFcEmbBias
+                    ))
+                }
                 emb = model.config.encConcat ? MLX.concatenated([emb, cemb], axis: -1) : (emb + cemb)
             } else {
-                let encErbSeq = encErbSeqState
+                let encErbSeq = model.config.featureType == "magnitude_48khz_hr"
+                    ? encErbSeqState[0..., 0..., 0..., 0..<(freqBins - 1)]
+                    : encErbSeqState
                 let encDfSeq = encDfSeqState
 
                 e0 = applyConvLast(input: encErbSeq, layer: encErbConv0)
@@ -1154,17 +1435,65 @@ extension DeepFilterNetModel {
 
                 c0 = applyConvLast(input: encDfSeq, layer: encDfConv0)
                 c1 = applyConvLast(input: c0, layer: encDfConv1)
+                if enableProfiling, profilingForceEvalPerStage {
+                    eval(e3, c1)
+                }
+                if enableProfiling {
+                    profInferEncoderConvSeconds += CFAbsoluteTimeGetCurrent() - tEncode0
+                }
 
-                var cemb = c1.transposed(0, 2, 3, 1).reshaped([1, 1, -1])
-                cemb = relu(model.groupedLinear(cemb, weight: encDfFcEmbWeight))
+                let tDPRNN0 = enableProfiling ? CFAbsoluteTimeGetCurrent() : 0
+                let pairedDPRNN = model.isDPDFNet
+                    ? applyDPRNNPairFused(erbInput: e3, dfInput: c1)
+                    : nil
+                let e3Embedding = pairedDPRNN?.erb
+                    ?? (model.isDPDFNet ? applyDPRNNStepSelected(
+                        e3,
+                        blocks: dprnnErbBlocks,
+                        packedWeights: dprnnErbPackedWeights,
+                        packedState: &dprnnErbPackedState,
+                        cpuState: &dprnnErbCPUState,
+                        mlxState: &recurrentState.dprnnErbInter
+                    ) : e3)
+                let c1Embedding = pairedDPRNN?.df
+                    ?? (model.isDPDFNet ? applyDPRNNStepSelected(
+                        c1,
+                        blocks: dprnnDfBlocks,
+                        packedWeights: dprnnDfPackedWeights,
+                        packedState: &dprnnDfPackedState,
+                        cpuState: &dprnnDfCPUState,
+                        mlxState: &recurrentState.dprnnDfInter
+                    ) : c1)
+                if enableProfiling, profilingForceEvalPerStage {
+                    eval(e3Embedding, c1Embedding)
+                }
+                if enableProfiling {
+                    profInferDPRNNSeconds += CFAbsoluteTimeGetCurrent() - tDPRNN0
+                    tProjection0 = CFAbsoluteTimeGetCurrent()
+                }
 
-                emb = e3.transposed(0, 2, 3, 1).reshaped([1, 1, -1])
+                var cemb = c1Embedding.transposed(0, 2, 3, 1).reshaped([1, 1, -1])
+                cemb = relu(model.groupedLinear(
+                    cemb,
+                    weight: encDfFcEmbWeight,
+                    bias: encDfFcEmbBias
+                ))
+
+                emb = e3Embedding.transposed(0, 2, 3, 1).reshaped([1, 1, -1])
+                if let encErbFcEmbWeight {
+                    emb = relu(model.groupedLinear(
+                        emb,
+                        weight: encErbFcEmbWeight,
+                        bias: encErbFcEmbBias
+                    ))
+                }
                 emb = model.config.encConcat ? MLX.concatenated([emb, cemb], axis: -1) : (emb + cemb)
             }
             if enableProfiling, profilingForceEvalPerStage {
                 eval(e3, c1, emb)
             }
             if enableProfiling {
+                profInferProjectionSeconds += CFAbsoluteTimeGetCurrent() - tProjection0
                 profInferEncodeSeconds += CFAbsoluteTimeGetCurrent() - tEncode0
             }
 
@@ -1210,7 +1539,20 @@ extension DeepFilterNetModel {
             } else {
                 return specMX[0, 0, 0, 0..., 0...]
             }
-            let specMasked = applyMask(spec: specMX, mask: mask)
+            let maskInputSpec: MLXArray
+            if model.isDPDFNet {
+                let delayedIndex = targetFrameIndex - convLookahead
+                let delayedSpec = rings.spec.get(absoluteIndex: delayedIndex)
+                    ?? zeroSpecFrame
+                maskInputSpec = delayedSpec
+                    .expandedDimensions(axis: 0)
+                    .expandedDimensions(axis: 0)
+                    .expandedDimensions(axis: 0)
+                    .asType(inferenceDType)
+            } else {
+                maskInputSpec = specMX
+            }
+            let specMasked = applyMask(spec: maskInputSpec, mask: mask)
             if enableProfiling, profilingForceEvalPerStage {
                 eval(mask, specMasked)
             }
@@ -1224,6 +1566,38 @@ extension DeepFilterNetModel {
             let tDf0 = enableProfiling ? CFAbsoluteTimeGetCurrent() : 0
             let c0ForDf = useCompiledNHWCEncode ? c0.transposed(0, 3, 1, 2) : c0
             let dfCoefsPacked = try dfDecoderStep(emb: emb, c0: c0ForDf)
+
+            if model.isDPDFNet {
+                let currentMasked = specMasked[0, 0, 0, 0..., 0...]
+                dpdfMaskedSpecRing.push(currentMasked)
+                dpdfCoefsRing.push(dfCoefsPacked)
+
+                let currentIndex = dpdfMaskedSpecRing.totalWritten - 1
+                let outputIndex = currentIndex - dfLookahead
+                let delayedCoefs = dpdfCoefsRing.get(absoluteIndex: outputIndex)
+                    ?? zeroDPDFCoefsFrame
+                let outputMasked = dpdfMaskedSpecRing.get(absoluteIndex: outputIndex)
+                    ?? zeroDPDFMaskedSpecFrame
+                let maskedHistory = dpdfMaskedHistory(currentIndex: currentIndex)
+                let outputMasked5D = outputMasked
+                    .expandedDimensions(axis: 0)
+                    .expandedDimensions(axis: 0)
+                    .expandedDimensions(axis: 0)
+                let enhanced = try deepFilterAssignPacked(
+                    spec: outputMasked5D,
+                    specMasked: outputMasked5D,
+                    dfCoefsPacked: delayedCoefs,
+                    targetFrameIndex: outputIndex,
+                    dfSpecHistory: maskedHistory
+                )[0, 0, 0, 0..., 0...]
+                if enableProfiling, profilingForceEvalPerStage {
+                    eval(dfCoefsPacked, enhanced)
+                }
+                if enableProfiling {
+                    profInferDfSeconds += CFAbsoluteTimeGetCurrent() - tDf0
+                }
+                return enhanced
+            }
 
             let specEnhanced = try deepFilterAssignPacked(
                 spec: specMX,
@@ -1279,7 +1653,7 @@ extension DeepFilterNetModel {
             y = y * layer.bnScale + layer.bnBias
             y = relu(y)
             let t = y.shape[2]
-            return y[0..., 0..., (t - 1)..<t, 0...]
+            return y[0..., 0..., (t - 1) ..< t, 0...]
         }
 
         func applyConvLastNHWC(input: MLXArray, layer: StreamConvLayer) -> MLXArray {
@@ -1301,7 +1675,7 @@ extension DeepFilterNetModel {
             }
             y = relu(y * layer.bnScaleNHWC + layer.bnBiasNHWC)
             let t = y.shape[1]
-            return y[0..., (t - 1)..<t, 0..., 0...]
+            return y[0..., (t - 1) ..< t, 0..., 0...]
         }
 
         func squeezedGRUStep(
@@ -1310,7 +1684,11 @@ extension DeepFilterNetModel {
             hiddenSize: Int,
             state: inout [MLXArray]?
         ) -> MLXArray {
-            var y = relu(model.groupedLinear(x, weight: gru.linearInWeight))
+            var y = relu(model.groupedLinear(
+                x,
+                weight: gru.linearInWeight,
+                bias: gru.linearInBias
+            ))
             var nextState = [MLXArray]()
             nextState.reserveCapacity(gru.layers.count)
             for (layer, layerDef) in gru.layers.enumerated() {
@@ -1327,7 +1705,11 @@ extension DeepFilterNetModel {
 
             state = nextState
             if let linearOut = gru.linearOutWeight {
-                y = relu(model.groupedLinear(y, weight: linearOut))
+                y = relu(model.groupedLinear(
+                    y,
+                    weight: linearOut,
+                    bias: gru.linearOutBias
+                ))
             }
             return y
         }
@@ -1347,7 +1729,7 @@ extension DeepFilterNetModel {
 
             if model.performanceConfig.enableMetalFusedGRUGates,
                xt.dtype == prevState.dtype,
-               (xt.dtype == .float32 || xt.dtype == .float16)
+               xt.dtype == .float32 || xt.dtype == .float16
             {
                 let gx = MLX.addMM(layer.bih, xt, layer.wihT)
                 let gh = MLX.addMM(layer.bhh, prevState, layer.whhT)
@@ -1364,7 +1746,7 @@ extension DeepFilterNetModel {
 
             if model.performanceConfig.preferCompiledGraphs {
                 let cacheKey = "b\(xt.shape[0]):i\(xt.shape[1]):h\(hiddenSize):\(xt.dtype)"
-                let compiled: (@Sendable ([MLXArray]) -> [MLXArray])
+                let compiled: @Sendable ([MLXArray]) -> [MLXArray]
                 if let cached = layer.compiledStepCache[cacheKey] {
                     compiled = cached
                 } else {
@@ -1378,11 +1760,11 @@ extension DeepFilterNetModel {
                         let gx = MLX.addMM(bih, xtIn, wihT)
                         let gh = MLX.addMM(bhh, prev, whhT)
 
-                        let xr = gx[0..., 0..<hiddenSize]
-                        let xz = gx[0..., hiddenSize..<(2 * hiddenSize)]
+                        let xr = gx[0..., 0 ..< hiddenSize]
+                        let xz = gx[0..., hiddenSize ..< (2 * hiddenSize)]
                         let xn = gx[0..., (2 * hiddenSize)...]
-                        let hr = gh[0..., 0..<hiddenSize]
-                        let hz = gh[0..., hiddenSize..<(2 * hiddenSize)]
+                        let hr = gh[0..., 0 ..< hiddenSize]
+                        let hz = gh[0..., hiddenSize ..< (2 * hiddenSize)]
                         let hn = gh[0..., (2 * hiddenSize)...]
 
                         let r = sigmoid(xr + hr)
@@ -1400,11 +1782,11 @@ extension DeepFilterNetModel {
             let gx = MLX.addMM(layer.bih, xt, layer.wihT)
             let gh = MLX.addMM(layer.bhh, prevState, layer.whhT)
 
-            let xr = gx[0..., 0..<hiddenSize]
-            let xz = gx[0..., hiddenSize..<(2 * hiddenSize)]
+            let xr = gx[0..., 0 ..< hiddenSize]
+            let xz = gx[0..., hiddenSize ..< (2 * hiddenSize)]
             let xn = gx[0..., (2 * hiddenSize)...]
-            let hr = gh[0..., 0..<hiddenSize]
-            let hz = gh[0..., hiddenSize..<(2 * hiddenSize)]
+            let hr = gh[0..., 0 ..< hiddenSize]
+            let hz = gh[0..., hiddenSize ..< (2 * hiddenSize)]
             let hn = gh[0..., (2 * hiddenSize)...]
 
             let r = sigmoid(xr + hr)
@@ -1432,11 +1814,11 @@ extension DeepFilterNetModel {
             let xtFlat = xt.asType(.float32).reshaped([-1]).asArray(Float.self)
             let hFlat = prevState.asType(.float32).reshaped([-1]).asArray(Float.self)
 
-            var newState = Array<Float>(repeating: 0, count: batchSize * hiddenSize)
-            var gxBuf = Array<Float>(repeating: 0, count: h3)
-            var ghBuf = Array<Float>(repeating: 0, count: h3)
+            var newState = [Float](repeating: 0, count: batchSize * hiddenSize)
+            var gxBuf = [Float](repeating: 0, count: h3)
+            var ghBuf = [Float](repeating: 0, count: h3)
 
-            for bi in 0..<batchSize {
+            for bi in 0 ..< batchSize {
                 let xtOff = bi * inputSize
                 let stOff = bi * hiddenSize
 
@@ -1471,7 +1853,7 @@ extension DeepFilterNetModel {
                 // GRU gates (PyTorch convention: (1-z)*n + z*h)
                 let biasIH = layer.cpuBiasIH
                 let biasHH = layer.cpuBiasHH
-                for k in 0..<hiddenSize {
+                for k in 0 ..< hiddenSize {
                     let xr = gxBuf[k] + biasIH[k]
                     let xz = gxBuf[hiddenSize + k] + biasIH[hiddenSize + k]
                     let xn = gxBuf[2 * hiddenSize + k] + biasIH[2 * hiddenSize + k]
@@ -1497,12 +1879,19 @@ extension DeepFilterNetModel {
             e0: MLXArray,
             inputsAreNHWC: Bool = false
         ) throws -> MLXArray {
-            let embDecStep = squeezedGRUStep(
+            var embDecStep = squeezedGRUStep(
                 emb,
                 gru: erbDecEmbGRU,
                 hiddenSize: model.config.embHiddenDim,
                 state: &recurrentState.erbDec
             )
+            if let erbDecFcEmbWeight {
+                embDecStep = relu(model.groupedLinear(
+                    embDecStep,
+                    weight: erbDecFcEmbWeight,
+                    bias: erbDecFcEmbBias
+                ))
+            }
             let e3BCHW: MLXArray
             let e2BCHW: MLXArray
             let e1BCHW: MLXArray
@@ -1538,15 +1927,34 @@ extension DeepFilterNetModel {
                 e0BCHW = e0
             }
 
-            var d3 = relu(try model.applyPathwayConv(e3BCHW, prefix: "erb_dec.conv3p")) + embDec
-            d3 = relu(try model.applyRegularBlock(d3, prefix: "erb_dec.convt3"))
-            var d2 = relu(try model.applyPathwayConv(e2BCHW, prefix: "erb_dec.conv2p")) + d3
-            d2 = relu(try model.applyTransposeBlock(d2, prefix: "erb_dec.convt2", fstride: 2))
-            var d1 = relu(try model.applyPathwayConv(e1BCHW, prefix: "erb_dec.conv1p")) + d2
-            d1 = relu(try model.applyTransposeBlock(d1, prefix: "erb_dec.convt1", fstride: 2))
-            let d0 = relu(try model.applyPathwayConv(e0BCHW, prefix: "erb_dec.conv0p")) + d1
-            let out = try model.applyOutputConv(d0, prefix: "erb_dec.conv0_out")
-            return sigmoid(out)
+            var d3 = try relu(model.applyPathwayConv(e3BCHW, prefix: "erb_dec.conv3p")) + embDec
+            let decoderStrides = model.config.decoderErbStrides
+            d3 = decoderStrides[0] == 1
+                ? try relu(model.applyRegularBlock(d3, prefix: "erb_dec.convt3"))
+                : try relu(model.applyTransposeBlock(
+                    d3,
+                    prefix: "erb_dec.convt3",
+                    fstride: decoderStrides[0]
+                ))
+            var d2 = try relu(model.applyPathwayConv(e2BCHW, prefix: "erb_dec.conv2p")) + d3
+            d2 = try relu(model.applyTransposeBlock(
+                d2,
+                prefix: "erb_dec.convt2",
+                fstride: decoderStrides[1]
+            ))
+            var d1 = try relu(model.applyPathwayConv(e1BCHW, prefix: "erb_dec.conv1p")) + d2
+            d1 = try relu(model.applyTransposeBlock(
+                d1,
+                prefix: "erb_dec.convt1",
+                fstride: decoderStrides[2]
+            ))
+            let d0 = try relu(model.applyPathwayConv(e0BCHW, prefix: "erb_dec.conv0p")) + d1
+            let out = sigmoid(try model.applyOutputConv(d0, prefix: "erb_dec.conv0_out"))
+            if model.config.featureType == "magnitude_48khz_hr" {
+                let reflected = out[0..., 0..., 0..., (out.shape[3] - 2)..<(out.shape[3] - 1)]
+                return MLX.concatenated([out, reflected], axis: 3)
+            }
+            return out
         }
 
         func dfDecoderStep(emb: MLXArray, c0: MLXArray) throws -> MLXArray {
@@ -1557,7 +1965,11 @@ extension DeepFilterNetModel {
                 state: &recurrentState.dfDec
             )
             if let dfDecSkipWeight {
-                c = c + model.groupedLinear(emb, weight: dfDecSkipWeight)
+                c = c + model.groupedLinear(
+                    emb,
+                    weight: dfDecSkipWeight,
+                    bias: dfDecSkipBias
+                )
             }
 
             dfConvpSeqState = Self.appendTimeFrame(dfConvpSeqState, frame: c0)
@@ -1580,20 +1992,38 @@ extension DeepFilterNetModel {
                     fstride: 1,
                     lookahead: 0
                 )
-                c = relu(try model.batchNorm(c, prefix: "df_dec.df_convp.3"))
+                c = try relu(model.batchNorm(c, prefix: "df_dec.df_convp.3"))
                 let t = c.shape[2]
-                c0p = c[0..., 0..., (t - 1)..<t, 0...].transposed(0, 2, 3, 1)
+                c0p = c[0..., 0..., (t - 1) ..< t, 0...].transposed(0, 2, 3, 1)
             }
 
-            let dfOut = tanh(model.groupedLinear(c, weight: dfDecOutWeight))
-                .reshaped([1, 1, nbDf, dfOrder * 2])
+            let dfOut = tanh(model.groupedLinear(
+                c,
+                weight: dfDecOutWeight,
+                bias: dfDecOutBias
+            ))
+            .reshaped([1, 1, nbDf, dfOrder * 2])
             return dfOut + c0p
         }
 
         func applyMask(spec: MLXArray, mask: MLXArray) -> MLXArray {
+            if model.config.maskType == "magnitude" {
+                let gains = mask.expandedDimensions(axis: -1)
+                if model.performanceConfig.enableMetalFusedMaskMultiply,
+                   let fused = DeepFilterNetKernelFusion.shared.applyMaskMultiply(
+                       spec: spec,
+                       gains: gains,
+                       threadGroupSize: model.performanceConfig.kernelThreadGroupSize,
+                       ensureContiguous: model.performanceConfig.ensureKernelContiguousInputs
+                   )
+                {
+                    return fused
+                }
+                return spec * gains
+            }
             if model.performanceConfig.enableMetalFusedErbInvMaskApply,
                spec.dtype == mask.dtype,
-               (spec.dtype == .float32 || spec.dtype == .float16),
+               spec.dtype == .float32 || spec.dtype == .float16,
                let fused = DeepFilterNetKernelFusion.shared.applyMaskErbInv(
                    spec: spec,
                    mask: mask,
@@ -1645,7 +2075,7 @@ extension DeepFilterNetModel {
 
             let coef = dfCoefsPacked
                 .reshaped([1, 1, nbDf, dfOrder, 2])
-                .transposed(0, 3, 1, 2, 4)[0, 0..., 0, 0..<nbDf, 0...]
+                .transposed(0, 3, 1, 2, 4)[0, 0..., 0, 0 ..< nbDf, 0...]
 
             let low: MLXArray
             if model.performanceConfig.enableMetalFusedStreamingDeepFilter,
@@ -1661,11 +2091,11 @@ extension DeepFilterNetModel {
                     .expandedDimensions(axis: 0)
             } else if model.performanceConfig.enableMetalFusedStreamingDeepFilter,
                       let fused = DeepFilterNetKernelFusion.shared.deepFilterStreamingFrame(
-                   specLow: specLow,
-                   coefs: coef,
-                   threadGroupSize: model.performanceConfig.kernelThreadGroupSize,
-                   ensureContiguous: model.performanceConfig.ensureKernelContiguousInputs
-               )
+                          specLow: specLow,
+                          coefs: coef,
+                          threadGroupSize: model.performanceConfig.kernelThreadGroupSize,
+                          ensureContiguous: model.performanceConfig.ensureKernelContiguousInputs
+                      )
             {
                 low = fused
                     .expandedDimensions(axis: 0)
@@ -1693,7 +2123,7 @@ extension DeepFilterNetModel {
 
             let highUnmasked = spec[0..., 0..., 0..., nbDf..., 0...]
             let specDf = MLX.concatenated([low, highUnmasked], axis: 3)
-            let lowAssigned = specDf[0..., 0..., 0..., 0..<nbDf, 0...]
+            let lowAssigned = specDf[0..., 0..., 0..., 0 ..< nbDf, 0...]
             let highMasked = specMasked[0..., 0..., 0..., nbDf..., 0...]
             return MLX.concatenated([lowAssigned, highMasked], axis: 3)
         }
@@ -1704,7 +2134,7 @@ extension DeepFilterNetModel {
             if t <= 1 {
                 return frame
             }
-            return MLX.concatenated([history[0..., 0..., 1..<t, 0...], frame], axis: 2)
+            return MLX.concatenated([history[0..., 0..., 1 ..< t, 0...], frame], axis: 2)
         }
 
         static func repeatedSequence(frame: MLXArray, count: Int) -> MLXArray {
@@ -1725,7 +2155,7 @@ extension DeepFilterNetModel {
             var frames = [MLXArray]()
             frames.reserveCapacity(requiredCount)
             if missing > 0 {
-                for _ in 0..<missing {
+                for _ in 0 ..< missing {
                     frames.append(zeroFrame)
                 }
             }
@@ -1742,7 +2172,7 @@ extension DeepFilterNetModel {
         func dfSpecHistoryForTargetFrame(_ targetFrameIndex: Int) -> MLXArray {
             var frames = [MLXArray]()
             frames.reserveCapacity(dfOrder)
-            for k in 0..<dfOrder {
+            for k in 0 ..< dfOrder {
                 let absoluteIndex = targetFrameIndex - dfSpecLeft + k
                 if let frame = rings.specLow.get(absoluteIndex: absoluteIndex) {
                     frames.append(frame)
@@ -1753,24 +2183,46 @@ extension DeepFilterNetModel {
             return MLX.stacked(frames, axis: 0)
         }
 
-        // Materialize recurrent tensors each hop so MLX does not keep growing a long lazy graph.
+        /// Materialize recurrent tensors each hop so MLX does not keep growing a long lazy graph.
         func materializeStreamingState(output: MLXArray) {
             eval(output, analysisMem, synthMem, erbState, dfState)
             if let encEmb = recurrentState.encEmb {
-                for x in encEmb { eval(x) }
+                for x in encEmb {
+                    eval(x)
+                }
             }
             if let erbDec = recurrentState.erbDec {
-                for x in erbDec { eval(x) }
+                for x in erbDec {
+                    eval(x)
+                }
             }
             if let dfDec = recurrentState.dfDec {
-                for x in dfDec { eval(x) }
+                for x in dfDec {
+                    eval(x)
+                }
+            }
+            if let dprnnErbInter = recurrentState.dprnnErbInter {
+                for x in dprnnErbInter {
+                    eval(x)
+                }
+            }
+            if let dprnnDfInter = recurrentState.dprnnDfInter {
+                for x in dprnnDfInter {
+                    eval(x)
+                }
+            }
+            if let dprnnErbPackedState {
+                eval(dprnnErbPackedState)
+            }
+            if let dprnnDfPackedState {
+                eval(dprnnDfPackedState)
             }
         }
 
         static func linspace(start: Float, end: Float, count: Int) -> [Float] {
             guard count > 1 else { return [start] }
             let step = (end - start) / Float(count - 1)
-            return (0..<count).map { start + Float($0) * step }
+            return (0 ..< count).map { start + Float($0) * step }
         }
     }
 }

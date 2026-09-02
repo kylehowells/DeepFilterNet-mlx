@@ -220,20 +220,37 @@ extension DeepFilterNetModel {
     func encode(featErb: MLXArray, featSpec: MLXArray)
         throws -> (MLXArray, MLXArray, MLXArray, MLXArray, MLXArray, MLXArray, MLXArray)
     {
-        let e0 = try applyEncoderConv(featErb, prefix: "enc.erb_conv0", main: 1, pointwise: nil, bn: 2, fstride: 1)
-        let e1 = try applyEncoderConv(e0, prefix: "enc.erb_conv1", main: 0, pointwise: 1, bn: 2, fstride: 2)
-        let e2 = try applyEncoderConv(e1, prefix: "enc.erb_conv2", main: 0, pointwise: 1, bn: 2, fstride: 2)
-        let e3 = try applyEncoderConv(e2, prefix: "enc.erb_conv3", main: 0, pointwise: 1, bn: 2, fstride: 1)
+        let strides = config.encoderErbStrides
+        let erbInput = config.featureType == "magnitude_48khz_hr"
+            ? featErb[0..., 0..., 0..., 0..<(config.freqBins - 1)]
+            : featErb
+        let e0 = try applyEncoderConv(erbInput, prefix: "enc.erb_conv0", main: 1, pointwise: nil, bn: 2, fstride: strides[0])
+        let e1 = try applyEncoderConv(e0, prefix: "enc.erb_conv1", main: 0, pointwise: 1, bn: 2, fstride: strides[1])
+        let e2 = try applyEncoderConv(e1, prefix: "enc.erb_conv2", main: 0, pointwise: 1, bn: 2, fstride: strides[2])
+        let e3 = try applyEncoderConv(e2, prefix: "enc.erb_conv3", main: 0, pointwise: 1, bn: 2, fstride: strides[3])
+        let e3Embedding = isDPDFNet ? try applyDPRNN(e3, prefix: "enc.dprnn_erb") : e3
 
         let c0 = try applyEncoderConv(featSpec, prefix: "enc.df_conv0", main: 1, pointwise: 2, bn: 3, fstride: 1)
         let c1 = try applyEncoderConv(c0, prefix: "enc.df_conv1", main: 0, pointwise: 1, bn: 2, fstride: 2)
+        let c1Embedding = isDPDFNet ? try applyDPRNN(c1, prefix: "enc.dprnn_df") : c1
 
-        let b = c1.shape[0]
-        let t = c1.shape[2]
-        var cemb = c1.transposed(0, 2, 3, 1).reshaped([b, t, -1])
-        cemb = relu(groupedLinear(cemb, weight: try w("enc.df_fc_emb.0.weight")))
+        let b = c1Embedding.shape[0]
+        let t = c1Embedding.shape[2]
+        var cemb = c1Embedding.transposed(0, 2, 3, 1).reshaped([b, t, -1])
+        cemb = relu(groupedLinear(
+            cemb,
+            weight: try w("enc.df_fc_emb.0.weight"),
+            bias: weights["enc.df_fc_emb.0.bias"]
+        ))
 
-        var emb = e3.transposed(0, 2, 3, 1).reshaped([b, t, -1])
+        var emb = e3Embedding.transposed(0, 2, 3, 1).reshaped([b, t, -1])
+        if let erbProjection = weights["enc.erb_fc_emb.0.weight"] {
+            emb = relu(groupedLinear(
+                emb,
+                weight: erbProjection,
+                bias: weights["enc.erb_fc_emb.0.bias"]
+            ))
+        }
         emb = config.encConcat ? MLX.concatenated([emb, cemb], axis: -1) : (emb + cemb)
 
         emb = try squeezedGRU(
@@ -261,7 +278,8 @@ extension DeepFilterNetModel {
         e1: MLXArray,
         e0: MLXArray
     ) throws -> MLXArray {
-        if performanceConfig.preferCompiledGraphs,
+        if !isDPDFNet,
+           performanceConfig.preferCompiledGraphs,
            emb.shape[1] <= 256,
            let fused = try decodeErbCompiled(
                emb: emb,
@@ -281,6 +299,14 @@ extension DeepFilterNetModel {
             linearOut: true
         )
 
+        if let erbProjection = weights["erb_dec.erb_fc_emb.0.weight"] {
+            embDec = relu(groupedLinear(
+                embDec,
+                weight: erbProjection,
+                bias: weights["erb_dec.erb_fc_emb.0.bias"]
+            ))
+        }
+
         let b = embDec.shape[0]
         let t = embDec.shape[1]
         let f8 = e3.shape[3]
@@ -288,14 +314,21 @@ extension DeepFilterNetModel {
 
         var d3 = relu(try applyPathwayConv(e3, prefix: "erb_dec.conv3p")) + embDec
         // Matches MLX/PyTorch DF decoder: convt3 is a regular conv block, not transposed.
-        d3 = relu(try applyRegularBlock(d3, prefix: "erb_dec.convt3"))
+        let decoderStrides = config.decoderErbStrides
+        d3 = decoderStrides[0] == 1
+            ? relu(try applyRegularBlock(d3, prefix: "erb_dec.convt3"))
+            : relu(try applyTransposeBlock(d3, prefix: "erb_dec.convt3", fstride: decoderStrides[0]))
         var d2 = relu(try applyPathwayConv(e2, prefix: "erb_dec.conv2p")) + d3
-        d2 = relu(try applyTransposeBlock(d2, prefix: "erb_dec.convt2", fstride: 2))
+        d2 = relu(try applyTransposeBlock(d2, prefix: "erb_dec.convt2", fstride: decoderStrides[1]))
         var d1 = relu(try applyPathwayConv(e1, prefix: "erb_dec.conv1p")) + d2
-        d1 = relu(try applyTransposeBlock(d1, prefix: "erb_dec.convt1", fstride: 2))
+        d1 = relu(try applyTransposeBlock(d1, prefix: "erb_dec.convt1", fstride: decoderStrides[2]))
         let d0 = relu(try applyPathwayConv(e0, prefix: "erb_dec.conv0p")) + d1
-        let out = try applyOutputConv(d0, prefix: "erb_dec.conv0_out")
-        return sigmoid(out)
+        let out = sigmoid(try applyOutputConv(d0, prefix: "erb_dec.conv0_out"))
+        if config.featureType == "magnitude_48khz_hr" {
+            let reflected = out[0..., 0..., 0..., (out.shape[3] - 2)..<(out.shape[3] - 1)]
+            return MLX.concatenated([out, reflected], axis: 3)
+        }
+        return out
     }
 
     func decodeDf(emb: MLXArray, c0: MLXArray) throws -> MLXArray {
@@ -307,7 +340,11 @@ extension DeepFilterNetModel {
         )
 
         if weights["df_dec.df_skip.weight"] != nil {
-            c = c + groupedLinear(emb, weight: try w("df_dec.df_skip.weight"))
+            c = c + groupedLinear(
+                emb,
+                weight: try w("df_dec.df_skip.weight"),
+                bias: weights["df_dec.df_skip.bias"]
+            )
         }
 
         var c0p = try conv2dLayer(
@@ -329,13 +366,31 @@ extension DeepFilterNetModel {
 
         let b = c.shape[0]
         let t = c.shape[1]
-        let dfOut = tanh(groupedLinear(c, weight: try w("df_dec.df_out.0.weight")))
+        let dfOut = tanh(groupedLinear(
+            c,
+            weight: try w("df_dec.df_out.0.weight"),
+            bias: weights["df_dec.df_out.0.bias"]
+        ))
             .reshaped([b, t, config.nbDf, config.dfOrder * 2])
 
         return dfOut + c0p
     }
 
     func applyMask(spec: MLXArray, mask: MLXArray) -> MLXArray {
+        if config.maskType == "magnitude" {
+            let gains = mask.expandedDimensions(axis: -1)
+            if performanceConfig.enableMetalFusedMaskMultiply,
+               let fused = DeepFilterNetKernelFusion.shared.applyMaskMultiply(
+                   spec: spec,
+                   gains: gains,
+                   threadGroupSize: performanceConfig.kernelThreadGroupSize,
+                   ensureContiguous: performanceConfig.ensureKernelContiguousInputs
+               )
+            {
+                return fused
+            }
+            return spec * gains
+        }
         if performanceConfig.enableMetalFusedErbInvMaskApply,
            spec.dtype == mask.dtype,
            (spec.dtype == .float32 || spec.dtype == .float16),

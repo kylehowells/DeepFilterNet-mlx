@@ -16,10 +16,9 @@ targets:
       - path: LocalModels/DeepFilterNet3-MLX
         type: folder
         buildPhase: resources
-      - path: LocalModels/DeepFilterNet3.mlpackage
+      - path: LocalModels/DeepFilterNet3-Streaming.mlpackage
         buildPhase: sources
-      - path: LocalModels/CoreMLAuxiliary
-        type: folder
+      - path: LocalModels/auxiliary.npz
         buildPhase: resources
       - path: LocalModels/input.wav
         buildPhase: resources
@@ -43,10 +42,9 @@ targets:
       - path: LocalModels/DeepFilterNet3-MLX
         type: folder
         buildPhase: resources
-      - path: LocalModels/DeepFilterNet3.mlpackage
+      - path: LocalModels/DeepFilterNet3-Streaming.mlpackage
         buildPhase: sources
-      - path: LocalModels/CoreMLAuxiliary
-        type: folder
+      - path: LocalModels/auxiliary.npz
         buildPhase: resources
       - path: LocalModels/input.wav
         buildPhase: resources

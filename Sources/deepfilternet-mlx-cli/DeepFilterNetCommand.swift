@@ -58,6 +58,9 @@ struct DeepFilterNetCLI: AsyncParsableCommand {
     @Option(name: .long, help: "Inference precision: fp32 or fp16")
     var precision: String = "fp32"
 
+    @Option(name: .long, help: "DPDFNet streaming recurrent backend: mlx or accelerate")
+    var dpdfnetBackend: String = DPDFNetStreamingBackend.accelerate.rawValue
+
     mutating func run() async throws {
         let inputURL = URL(fileURLWithPath: input).standardizedFileURL
         guard FileManager.default.fileExists(atPath: inputURL.path) else {
@@ -76,6 +79,9 @@ struct DeepFilterNetCLI: AsyncParsableCommand {
         let started = CFAbsoluteTimeGetCurrent()
         guard let runtimePrecision = DeepFilterNetPrecision(rawValue: precision.lowercased()) else {
             throw ValidationError("Unsupported precision: \(precision)")
+        }
+        guard let runtimeDPDFNetBackend = DPDFNetStreamingBackend(rawValue: dpdfnetBackend.lowercased()) else {
+            throw ValidationError("Unsupported DPDFNet backend: \(dpdfnetBackend)")
         }
         let modelRuntime = try await DeepFilterNetModel.fromPretrained(
             model,
@@ -118,7 +124,8 @@ struct DeepFilterNetCLI: AsyncParsableCommand {
                 maxDbDfThresh: maxDbDfThresh,
                 enableProfiling: profileStream,
                 profilingForceEvalPerStage: profileStream,
-                materializeEveryHops: max(1, materializeEveryHops)
+                materializeEveryHops: max(1, materializeEveryHops),
+                dpdfnetBackend: runtimeDPDFNetBackend
             )
 
             if profileStream {

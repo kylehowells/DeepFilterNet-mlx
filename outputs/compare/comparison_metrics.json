@@ -1,0 +1,20 @@
+{
+  "reference_label": "Official PyTorch CLI",
+  "candidate_label": "DeepFilterNet3 Core ML",
+  "sample_rate_hz": 48000,
+  "samples_compared": 2502126,
+  "duration_seconds": 52.127625,
+  "rms_original": 0.11609736829996109,
+  "rms_reference": 0.0913940817117691,
+  "rms_candidate": 0.09142212569713593,
+  "noise_rms_reference": 0.06340012699365616,
+  "noise_rms_candidate": 0.06334421038627625,
+  "correlation": 0.9999694510322059,
+  "mae": 0.000288826588075608,
+  "mse": 5.108098548589624e-07,
+  "max_abs_diff": 0.01684148609638214,
+  "ser_db": 42.134918212890625,
+  "spectral_mae": 2.461209760440397e-06,
+  "spectral_max_diff": 0.012978769838809967,
+  "rmse": 0.0007147096330299973
+}

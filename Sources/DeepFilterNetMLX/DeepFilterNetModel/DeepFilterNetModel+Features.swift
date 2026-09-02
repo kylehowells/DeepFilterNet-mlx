@@ -11,11 +11,14 @@ extension DeepFilterNetModel {
     /// Beyond ~8800 frames (~90s at 48kHz/hop480), 1/a^t overflows float32 max (3.4e+38).
     private static let normChunkSize = 4000
 
-    func bandMeanNorm(_ x: MLXArray) -> MLXArray {
+    func bandMeanNorm(_ x: MLXArray, initialState: [Float]? = nil) -> MLXArray {
         let frames = x.shape[0]
         let a = normAlpha()
         let oneMinusA = Float(1.0) - a
-        let initState = MLXArray(Self.linspace(start: -60.0, end: -90.0, count: x.shape[1]))
+        let initValues = initialState?.count == x.shape[1]
+            ? initialState!
+            : Self.linspace(start: -60.0, end: -90.0, count: x.shape[1])
+        let initState = MLXArray(initValues)
 
         if frames <= Self.normChunkSize {
             let time = MLXArray.arange(frames).asType(.float32)
@@ -55,11 +58,18 @@ extension DeepFilterNetModel {
         return MLX.concatenated(results, axis: 0)
     }
 
-    func bandUnitNorm(real: MLXArray, imag: MLXArray) -> (MLXArray, MLXArray) {
+    func bandUnitNorm(
+        real: MLXArray,
+        imag: MLXArray,
+        initialState: [Float]? = nil
+    ) -> (MLXArray, MLXArray) {
         let frames = real.shape[0]
         let a = normAlpha()
         let oneMinusA = Float(1.0) - a
-        let initState = MLXArray(Self.linspace(start: 0.001, end: 0.0001, count: real.shape[1]))
+        let initValues = initialState?.count == real.shape[1]
+            ? initialState!
+            : Self.linspace(start: 0.001, end: 0.0001, count: real.shape[1])
+        let initState = MLXArray(initValues)
         let mag = MLX.sqrt(real.square() + imag.square())
 
         if frames <= Self.normChunkSize {

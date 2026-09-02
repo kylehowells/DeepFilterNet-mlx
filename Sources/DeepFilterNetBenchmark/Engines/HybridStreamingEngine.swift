@@ -13,6 +13,7 @@ import MLXNN
 public final class HybridStreamingEngine: StreamingEngine {
     public let engineType: StreamingEngineType = .hybrid
     public var supportsOffline: Bool { true }
+    public var supportsCatchUpBatching: Bool { true }
 
     private var model: DeepFilterNetModel?
     private var streamer: DeepFilterNetModel.DeepFilterNetStreamer?
@@ -71,6 +72,10 @@ public final class HybridStreamingEngine: StreamingEngine {
 
     public func prepare(model: DeepFilterNetModel) throws -> Double {
         let t0 = CFAbsoluteTimeGetCurrent()
+        guard model.modelVersion == "DeepFilterNet2"
+                || model.modelVersion == "DeepFilterNet3" else {
+            throw BenchmarkError.unsupportedModelVersion
+        }
         self.model = model
 
         // Configure for hybrid: compiled graphs ON (fuses conv dispatches)
@@ -119,6 +124,20 @@ public final class HybridStreamingEngine: StreamingEngine {
         // With GRU gate fusion disabled, the GRU fallback path uses standard MLX ops
         // which are still efficient in the compiled graph context.
         return try streamer.processChunk(samples)
+    }
+
+    public func processHops(_ hops: [[Float]]) throws -> [Float] {
+        guard let streamer else {
+            throw BenchmarkError.engineNotPrepared
+        }
+        guard !hops.isEmpty else { return [] }
+        let sampleCount = hops.reduce(0) { $0 + $1.count }
+        var contiguous = [Float]()
+        contiguous.reserveCapacity(sampleCount)
+        for hop in hops {
+            contiguous.append(contentsOf: hop)
+        }
+        return try streamer.processChunk(contiguous)
     }
 
     public func flush() throws -> [Float] {

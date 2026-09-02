@@ -1,5 +1,6 @@
 import ArgumentParser
 import DeepFilterNetBenchmark
+import DeepFilterNetCoreML
 import DeepFilterNetMLX
 import Foundation
 import MLX
@@ -29,8 +30,17 @@ struct BenchmarkCLI: AsyncParsableCommand {
     @Option(name: .long, help: "Number of measurement runs")
     var runs: Int = 3
 
-    @Option(name: .long, help: "Engines to benchmark (comma-separated: mlx,cpu,hybrid,coreml or 'all')")
+    @Option(name: .long, help: "Streaming throughput batch sizes in hops (comma-separated)")
+    var streamBatchSizes: String = "1"
+
+    @Option(name: .long, help: "Engines to benchmark (comma-separated: mlx,dpdf-mlx,dpdf-accelerate,dpdf-coreml,dpdf-coreml-explicit,dpdf-coreml-fp32,cpu,hybrid,coreml or 'all')")
     var engines: String = "all"
+
+    @Option(name: .long, help: "Directory containing the selected Core ML model assets (defaults to --model directory)")
+    var coremlModelDir: String?
+
+    @Option(name: .long, help: "Core ML compute units: all, cpuAndGPU, cpuAndNeuralEngine, cpuOnly")
+    var coremlComputeUnits: String = "all"
 
     @Flag(name: .long, help: "Skip offline benchmarks")
     var skipOffline: Bool = false
@@ -49,6 +59,18 @@ struct BenchmarkCLI: AsyncParsableCommand {
 
     @Option(name: .long, help: "Maximum audio duration for the live-clock benchmark")
     var liveDuration: Double?
+
+    @Flag(name: .long, help: "Batch already-queued hops when the live clock falls behind")
+    var catchUp: Bool = false
+
+    @Option(name: .long, help: "Maximum queued hops in one catch-up submission")
+    var maxCatchUpHops: Int = 8
+
+    @Option(name: .long, help: "Inject one scheduler stall at this zero-based hop")
+    var injectStallHop: Int?
+
+    @Option(name: .long, help: "Duration of the injected scheduler stall in milliseconds")
+    var injectStallMs: Double = 0
 
     mutating func run() async throws {
         let inputURL = URL(fileURLWithPath: input).standardizedFileURL
@@ -90,18 +112,89 @@ struct BenchmarkCLI: AsyncParsableCommand {
         let engineNames = engines.lowercased() == "all"
             ? ["mlx", "cpu", "hybrid", "coreml"]
             : engines.lowercased().split(separator: ",").map(String.init)
+        let throughputBatchSizes = streamBatchSizes
+            .split(separator: ",")
+            .compactMap { Int(String($0).trimmingCharacters(in: .whitespaces)) }
+            .map { max(1, $0) }
+        guard !throughputBatchSizes.isEmpty else {
+            throw ValidationError("--stream-batch-sizes must contain at least one positive integer")
+        }
+        guard let parsedCoreMLComputeUnits = DeepFilterNetCoreMLComputeUnits(
+            rawValue: coremlComputeUnits
+        ) else {
+            throw ValidationError(
+                "--coreml-compute-units must be all, cpuAndGPU, cpuAndNeuralEngine, or cpuOnly"
+            )
+        }
+        let requestsCoreML = engineNames.contains {
+            $0.trimmingCharacters(in: .whitespaces).contains("coreml")
+        }
+        let coreMLDirectory: URL
+        if let coremlModelDir {
+            coreMLDirectory = URL(fileURLWithPath: coremlModelDir).standardizedFileURL
+        } else if requestsCoreML {
+            let variant: DeepFilterNetCoreMLVariant
+            switch modelRuntime.config.dpdfnetProfile {
+            case "16khz": variant = .dpdfNet4
+            case "48khz_hr": variant = .dpdfNet8HighResolution
+            default: variant = .deepFilterNet3
+            }
+            coreMLDirectory = try await DeepFilterNetCoreMLModelLoader.resolve(
+                variant: variant,
+                token: hfToken
+            )
+        } else {
+            coreMLDirectory = modelRuntime.modelDirectory
+        }
 
         var engineInstances = [(String, StreamingEngine)]()
         for name in engineNames {
             switch name.trimmingCharacters(in: .whitespaces) {
             case "mlx":
                 engineInstances.append(("MLX GPU", MLXStreamingEngine()))
+            case "dpdf-mlx":
+                engineInstances.append(("DPDFNet MLX", MLXStreamingEngine(dpdfnetBackend: .mlx)))
+            case "dpdf-accelerate":
+                engineInstances.append(("DPDFNet MLX + Accelerate", MLXStreamingEngine(dpdfnetBackend: .accelerate)))
+            case "dpdf-coreml":
+                engineInstances.append((
+                    "DPDFNet Core ML",
+                    DPDFNetCoreMLStreamingEngine(
+                        modelDirectory: coreMLDirectory,
+                        stateMode: .resident,
+                        computeUnits: parsedCoreMLComputeUnits
+                    )
+                ))
+            case "dpdf-coreml-explicit":
+                engineInstances.append((
+                    "DPDFNet Core ML explicit state",
+                    DPDFNetCoreMLStreamingEngine(
+                        modelDirectory: coreMLDirectory,
+                        stateMode: .explicit,
+                        computeUnits: parsedCoreMLComputeUnits
+                    )
+                ))
+            case "dpdf-coreml-fp32":
+                engineInstances.append((
+                    "DPDFNet Core ML FP32",
+                    DPDFNetCoreMLStreamingEngine(
+                        modelDirectory: coreMLDirectory,
+                        stateMode: .explicitFP32,
+                        computeUnits: parsedCoreMLComputeUnits
+                    )
+                ))
             case "cpu":
                 engineInstances.append(("CPU + Accelerate", CPUAccelerateEngine()))
             case "hybrid":
                 engineInstances.append(("Hybrid", HybridStreamingEngine()))
             case "coreml":
-                engineInstances.append(("CoreML + ANE", CoreMLStreamingEngine()))
+                engineInstances.append((
+                    "DeepFilterNet3 Core ML",
+                    CoreMLStreamingEngine(
+                        modelDirectory: coreMLDirectory,
+                        computeUnits: parsedCoreMLComputeUnits
+                    )
+                ))
             default:
                 print("Unknown engine: \(name), skipping")
             }
@@ -137,16 +230,19 @@ struct BenchmarkCLI: AsyncParsableCommand {
             }
 
             if !skipStreaming {
-                do {
-                    let result = try runner.benchmarkStreaming(
-                        engine: engine,
-                        warmupRuns: warmup,
-                        measureRuns: runs,
-                        verbose: verbose
-                    )
-                    streamingResults.append(result)
-                } catch {
-                    print("  Streaming failed: \(error)")
+                for batchSize in throughputBatchSizes {
+                    do {
+                        let result = try runner.benchmarkStreaming(
+                            engine: engine,
+                            warmupRuns: warmup,
+                            measureRuns: runs,
+                            batchSize: batchSize,
+                            verbose: verbose
+                        )
+                        streamingResults.append(result)
+                    } catch {
+                        print("  Streaming batch \(batchSize) failed: \(error)")
+                    }
                 }
             }
 
@@ -155,6 +251,10 @@ struct BenchmarkCLI: AsyncParsableCommand {
                     let result = try runner.benchmarkLive(
                         engine: engine,
                         maximumDurationSeconds: liveDuration,
+                        catchUpEnabled: catchUp,
+                        maximumCatchUpHops: max(1, maxCatchUpHops),
+                        injectedStallHop: injectStallHop,
+                        injectedStallSeconds: max(0, injectStallMs) / 1000.0,
                         verbose: true
                     )
                     liveResults.append(result)
@@ -170,27 +270,56 @@ struct BenchmarkCLI: AsyncParsableCommand {
         if saveOutput {
             print("Saving streaming output for quality comparison...")
             for (displayName, engine) in engineInstances {
-                engine.reset()
-                _ = try engine.prepare(model: modelRuntime)
-                var outputSamples = [Float]()
-                var offset = 0
-                while offset + modelRuntime.config.hopSize <= audioSamples.count {
-                    let hop = Array(audioSamples[offset..<(offset + modelRuntime.config.hopSize)])
-                    let out = try engine.processHop(hop)
-                    outputSamples.append(contentsOf: out)
-                    offset += modelRuntime.config.hopSize
-                }
-                let tail = try engine.flush()
-                outputSamples.append(contentsOf: tail)
+                for batchSize in throughputBatchSizes {
+                    engine.reset()
+                    do {
+                        _ = try engine.prepare(model: modelRuntime)
+                        var outputSamples = [Float]()
+                        var offset = 0
+                        let hopSize = modelRuntime.config.hopSize
+                        while offset + hopSize <= audioSamples.count {
+                            let available = (audioSamples.count - offset) / hopSize
+                            let count = min(batchSize, available)
+                            var hops = [[Float]]()
+                            hops.reserveCapacity(count)
+                            for _ in 0..<count {
+                                hops.append(Array(audioSamples[offset..<(offset + hopSize)]))
+                                offset += hopSize
+                            }
+                            outputSamples.append(contentsOf: try engine.processHops(hops))
+                        }
+                        if offset < audioSamples.count {
+                            let remaining = audioSamples.count - offset
+                            var finalHop = [Float](repeating: 0, count: hopSize)
+                            finalHop.replaceSubrange(
+                                0..<remaining,
+                                with: audioSamples[offset..<audioSamples.count]
+                            )
+                            outputSamples.append(contentsOf: try engine.processHop(finalHop))
+                        }
+                        outputSamples.append(contentsOf: try engine.flush())
+                        if outputSamples.count > audioSamples.count {
+                            outputSamples.removeLast(outputSamples.count - audioSamples.count)
+                        } else if outputSamples.count < audioSamples.count {
+                            outputSamples.append(
+                                contentsOf: repeatElement(
+                                    0, count: audioSamples.count - outputSamples.count
+                                )
+                            )
+                        }
 
-                let safeName = displayName.lowercased()
-                    .replacingOccurrences(of: " ", with: "_")
-                    .replacingOccurrences(of: "+", with: "")
-                    .replacingOccurrences(of: "__", with: "_")
-                let outURL = outputDirURL.appendingPathComponent("output_\(safeName).wav")
-                let outMLX = MLXArray(outputSamples)
-                try AudioIO.saveMonoWav(samples: outMLX, sampleRate: Double(modelRuntime.sampleRate), url: outURL)
-                print("  \(displayName) -> \(outURL.path) (\(outputSamples.count) samples)")
+                        let safeName = displayName.lowercased()
+                            .replacingOccurrences(of: " ", with: "_")
+                            .replacingOccurrences(of: "+", with: "")
+                            .replacingOccurrences(of: "__", with: "_")
+                        let outURL = outputDirURL.appendingPathComponent("output_\(safeName)_batch\(batchSize).wav")
+                        let outMLX = MLXArray(outputSamples)
+                        try AudioIO.saveMonoWav(samples: outMLX, sampleRate: Double(modelRuntime.sampleRate), url: outURL)
+                        print("  \(displayName) batch \(batchSize) -> \(outURL.path) (\(outputSamples.count) samples)")
+                    } catch {
+                        print("  \(displayName) batch \(batchSize) output failed: \(error)")
+                    }
+                }
             }
             print()
         }
@@ -223,7 +352,7 @@ struct BenchmarkCLI: AsyncParsableCommand {
 
         print()
         print("To generate graphs, run:")
-        print("  python Scripts/generate_benchmark_graphs.py \(jsonURL.path)")
+        print("  python Scripts/Visualization/generate_benchmark_graphs.py \(jsonURL.path)")
     }
 
     func printSummary(offlineResults: [OfflineBenchmarkResult], streamingResults: [StreamingBenchmarkResult], liveResults: [LiveBenchmarkResult]) {
@@ -250,7 +379,7 @@ struct BenchmarkCLI: AsyncParsableCommand {
                 let totalT = String(format: "%.3f", r.totalStreamingTimeSeconds)
                 let rt = String(format: "%.1f", r.realtimeFactor)
                 print("  \(r.engineType.displayName):")
-                print("    Init: \(initT)s | Startup: \(startT)ms/hop | Steady: \(steadyT)ms/hop")
+                print("    Batch: \(r.batchSize) | Init: \(initT)s | Startup: \(startT)ms/hop | Steady: \(steadyT)ms/hop")
                 print("    Total: \(totalT)s | RT: \(rt)x")
             }
             print()
@@ -272,7 +401,7 @@ struct BenchmarkCLI: AsyncParsableCommand {
                 let compute = String(format: "%.3f/%.3f/%.3f", r.processingLatencyP50Seconds * 1000.0, r.processingLatencyP95Seconds * 1000.0, r.processingLatencyP99Seconds * 1000.0)
                 let output = r.inputToOutputLatencyP95Seconds.map { String(format: "%.3fms", $0 * 1000.0) } ?? "no output"
                 let miss = String(format: "%.2f%%", r.deadlineMissRate * 100.0)
-                print("  \(r.engineType.displayName): compute p50/p95/p99 \(compute)ms | output p95 \(output) | misses \(miss) | live \(r.isLiveCapable ? "yes" : "no")")
+                print("  \(r.engineType.displayName): compute p50/p95/p99 \(compute)ms | output p95 \(output) | misses \(miss) | direct \(r.isDirectCallbackCapable ? "yes" : "no") | catch-up \(r.isCatchUpCapable ? "yes" : "no")")
             }
         }
     }

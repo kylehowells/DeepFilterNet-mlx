@@ -11,6 +11,7 @@ public enum DeepFilterNetError: Error, LocalizedError, CustomStringConvertible {
     case missingWeightKey(String)
     case invalidAudioShape([Int])
     case streamingNotSupportedForModelVersion(String)
+    case unsupportedDPDFNetProfile(String)
 
     public var errorDescription: String? { description }
 
@@ -30,6 +31,8 @@ public enum DeepFilterNetError: Error, LocalizedError, CustomStringConvertible {
             return "Expected mono 1D audio array, got shape: \(shape)"
         case .streamingNotSupportedForModelVersion(let version):
             return "Streaming is not supported for model version \(version). Use offline enhancement instead."
+        case .unsupportedDPDFNetProfile(let profile):
+            return "DPDFNet profile \(profile) has not been implemented by this runtime yet."
         }
     }
 }
@@ -48,6 +51,11 @@ public enum DeepFilterNetPrecision: String, CaseIterable, Sendable {
     }
 }
 
+public enum DPDFNetStreamingBackend: String, CaseIterable, Sendable {
+    case mlx
+    case accelerate
+}
+
 public struct DeepFilterNetStreamingConfig: Sendable {
     public var padEndFrames: Int
     public var compensateDelay: Bool
@@ -58,6 +66,7 @@ public struct DeepFilterNetStreamingConfig: Sendable {
     public var enableProfiling: Bool
     public var profilingForceEvalPerStage: Bool
     public var materializeEveryHops: Int
+    public var dpdfnetBackend: DPDFNetStreamingBackend
 
     public init(
         padEndFrames: Int = 3,
@@ -68,7 +77,8 @@ public struct DeepFilterNetStreamingConfig: Sendable {
         maxDbDfThresh: Float = 20.0,
         enableProfiling: Bool = false,
         profilingForceEvalPerStage: Bool = false,
-        materializeEveryHops: Int = 512
+        materializeEveryHops: Int = 512,
+        dpdfnetBackend: DPDFNetStreamingBackend = .accelerate
     ) {
         self.padEndFrames = padEndFrames
         self.compensateDelay = compensateDelay
@@ -79,6 +89,7 @@ public struct DeepFilterNetStreamingConfig: Sendable {
         self.enableProfiling = enableProfiling
         self.profilingForceEvalPerStage = profilingForceEvalPerStage
         self.materializeEveryHops = materializeEveryHops
+        self.dpdfnetBackend = dpdfnetBackend
     }
 }
 

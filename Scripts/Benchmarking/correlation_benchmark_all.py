@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import sys
 import json
 import math
 import os
@@ -351,31 +353,36 @@ def main() -> None:
 
     parser.add_argument(
         "--py-venv",
-        default="/Users/kylehowells/Developer/Example-Projects/mlx-audio-master-codex/.venv/bin/python",
+        default=os.environ.get("DFN_PYTHON", sys.executable),
     )
     parser.add_argument(
         "--pytorch-model-dir",
-        default="/Users/kylehowells/Developer/Example-Projects/DeepFilterNet/DeepFilterNet/models/extracted/DeepFilterNet3",
+        default=os.environ.get("DFN_PYTORCH_MODEL_DIR"),
+        required="DFN_PYTORCH_MODEL_DIR" not in os.environ,
     )
     parser.add_argument(
         "--rust-bin",
-        default="/Users/kylehowells/Developer/Example-Projects/DeepFilterNet/DeepFilterNet/target/release/deep-filter",
+        default=os.environ.get("DFN_RUST_BINARY"),
+        required="DFN_RUST_BINARY" not in os.environ,
     )
     parser.add_argument(
         "--mlx-model-dir",
-        default="/Users/kylehowells/Developer/Example-Projects/mlx-audio-master-codex/models/DeepFilterNet3",
+        default=os.environ.get("DFN_PYTHON_MLX_MODEL_DIR"),
+        required="DFN_PYTHON_MLX_MODEL_DIR" not in os.environ,
     )
     parser.add_argument(
         "--mlx-python-repo",
-        default="/Users/kylehowells/Developer/Example-Projects/mlx-audio-master-codex",
+        default=os.environ.get("DFN_PYTHON_MLX_REPO"),
+        required="DFN_PYTHON_MLX_REPO" not in os.environ,
     )
     parser.add_argument(
         "--mlx-swift-repo",
-        default="/Users/kylehowells/Developer/Example-Projects/mlx-audio-swift-master",
+        default=os.environ.get("DFN_MLX_SWIFT_REPO"),
+        required="DFN_MLX_SWIFT_REPO" not in os.environ,
     )
     parser.add_argument(
         "--new-swift-repo",
-        default="/Users/kylehowells/Developer/Github/DeepFilterNet-mlx",
+        default=Path(__file__).resolve().parents[2],
     )
     parser.add_argument("--new-swift-materialize-hops", type=int, default=96)
 

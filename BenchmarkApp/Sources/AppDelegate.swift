@@ -61,11 +61,14 @@ final class BenchmarkViewController: UIViewController {
             audioSamples: audio.asType(.float32).asArray(Float.self),
             sampleRate: sampleRate
         )
+        guard let resourceDirectory = Bundle.main.resourceURL else {
+            throw BenchmarkAppError.missingResources
+        }
         let engines: [StreamingEngine] = [
             MLXStreamingEngine(),
             CPUAccelerateEngine(),
             HybridStreamingEngine(),
-            CoreMLStreamingEngine(),
+            CoreMLStreamingEngine(modelDirectory: resourceDirectory),
         ]
         var results = [LiveBenchmarkResult]()
         let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]

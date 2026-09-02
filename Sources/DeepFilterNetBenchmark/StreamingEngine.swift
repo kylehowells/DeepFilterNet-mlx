@@ -18,6 +18,13 @@ public protocol StreamingEngine: AnyObject {
     /// Returns enhanced output samples, or empty if buffering (startup).
     func processHop(_ samples: [Float]) throws -> [Float]
 
+    /// Process already-queued hops in one backend submission while preserving
+    /// the model's state transition for every individual hop.
+    func processHops(_ hops: [[Float]]) throws -> [Float]
+
+    /// Whether processHops can amortize work compared with repeated processHop calls.
+    var supportsCatchUpBatching: Bool { get }
+
     /// Flush any remaining buffered audio.
     func flush() throws -> [Float]
 
@@ -33,6 +40,16 @@ public protocol StreamingEngine: AnyObject {
 
 // Default: no offline support
 extension StreamingEngine {
+    public var supportsCatchUpBatching: Bool { false }
+
+    public func processHops(_ hops: [[Float]]) throws -> [Float] {
+        var output = [Float]()
+        for hop in hops {
+            output.append(contentsOf: try processHop(hop))
+        }
+        return output
+    }
+
     public var supportsOffline: Bool { false }
     public func enhanceOffline(_ audio: MLXArray, model: DeepFilterNetModel) throws -> MLXArray {
         fatalError("\(engineType.displayName) does not support offline enhancement")

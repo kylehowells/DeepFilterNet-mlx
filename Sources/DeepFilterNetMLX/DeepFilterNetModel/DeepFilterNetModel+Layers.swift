@@ -48,6 +48,9 @@ extension DeepFilterNetModel {
     }
 
     func applyTransposeBlock(_ x: MLXArray, prefix: String, fstride: Int) throws -> MLXArray {
+        if weights["\(prefix).0.convs.0.weight"] != nil {
+            return try applySubpixelBlock(x, prefix: prefix, fstride: fstride)
+        }
         var y = try convTranspose2dLayer(
             x,
             weightKey: "\(prefix).0.weight",
@@ -423,7 +426,11 @@ extension DeepFilterNetModel {
         hiddenSize: Int,
         linearOut: Bool
     ) throws -> MLXArray {
-        var y = relu(groupedLinear(x, weight: try w("\(prefix).linear_in.0.weight")))
+        var y = relu(groupedLinear(
+            x,
+            weight: try w("\(prefix).linear_in.0.weight"),
+            bias: weights["\(prefix).linear_in.0.bias"]
+        ))
 
         var layer = 0
         while weights["\(prefix).gru.weight_ih_l\(layer)"] != nil {
@@ -432,12 +439,16 @@ extension DeepFilterNetModel {
         }
 
         if linearOut, weights["\(prefix).linear_out.0.weight"] != nil {
-            y = relu(groupedLinear(y, weight: try w("\(prefix).linear_out.0.weight")))
+            y = relu(groupedLinear(
+                y,
+                weight: try w("\(prefix).linear_out.0.weight"),
+                bias: weights["\(prefix).linear_out.0.bias"]
+            ))
         }
         return y
     }
 
-    func groupedLinear(_ x: MLXArray, weight: MLXArray) -> MLXArray {
+    func groupedLinear(_ x: MLXArray, weight: MLXArray, bias: MLXArray? = nil) -> MLXArray {
         let groups = weight.shape[0]
         let ws = weight.shape[1]
         let hs = weight.shape[2]
@@ -448,7 +459,11 @@ extension DeepFilterNetModel {
             .expandedDimensions(axis: 0)
             .expandedDimensions(axis: 0)
         let out = MLX.matmul(xBTG1I, w11GIH).squeezed(axis: 3)
-        return out.reshaped([b, t, groups * hs])
+        var flattened = out.reshaped([b, t, groups * hs])
+        if let bias {
+            flattened = flattened + bias
+        }
+        return flattened
     }
 
     func pytorchGRULayer(

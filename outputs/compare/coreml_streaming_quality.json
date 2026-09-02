@@ -1,0 +1,20 @@
+{
+  "audio_duration_seconds": 52.12764583333333,
+  "compared_duration_seconds": 52.12,
+  "sample_rate": 48000,
+  "reference_samples": 2502127,
+  "coreml_samples": 2501760,
+  "correlation": 0.9999932822958746,
+  "mae": 0.00016497907927259803,
+  "mse": 1.1388151222035958e-07,
+  "rmse": 0.0003374633379280567,
+  "max_abs_error": 0.006281062960624695,
+  "ser_db": 48.65446090698242,
+  "reference_rms": 0.09140074998140335,
+  "coreml_rms": 0.09143545478582382,
+  "rms_ratio": 1.0003796815872192,
+  "spectral_complex_mae": 1.5740552044007927e-06,
+  "spectrogram_db_mae": 5.865640163421631,
+  "spectrogram_db_p95_abs_error": 31.167259216308594,
+  "spectrogram_db_energy_weighted_mae": 0.0266321562230587
+}

@@ -172,6 +172,10 @@ public final class CPUAccelerateEngine: StreamingEngine {
 
     public func prepare(model: DeepFilterNetModel) throws -> Double {
         let t0 = CFAbsoluteTimeGetCurrent()
+        guard model.modelVersion == "DeepFilterNet2"
+                || model.modelVersion == "DeepFilterNet3" else {
+            throw BenchmarkError.unsupportedModelVersion
+        }
 
         // Copy config
         fftSize = model.config.fftSize
@@ -546,11 +550,11 @@ public final class CPUAccelerateEngine: StreamingEngine {
         let e3Flat = flattenFreqMajor(e3Frame, channels: e3.channels, freqDim: e3.freqDim)
 
         // cemb = relu(groupedLinear(c1Flat))
-        var cemb = cpuGroupedLinearRelu(c1Flat,
-                                         weight: encDfFcEmbWeight,
-                                         groups: encDfFcEmbGroups,
-                                         ipg: encDfFcEmbIPG,
-                                         opg: encDfFcEmbOPG)
+        let cemb = cpuGroupedLinearRelu(c1Flat,
+                                        weight: encDfFcEmbWeight,
+                                        groups: encDfFcEmbGroups,
+                                        ipg: encDfFcEmbIPG,
+                                        opg: encDfFcEmbOPG)
 
         // emb = e3Flat + cemb (when encConcat is false)
         var emb: [Float]
@@ -1016,35 +1020,7 @@ public final class CPUAccelerateEngine: StreamingEngine {
         let outFreq = (inFreq - 1) * fstride + kW - 2 * freqPad + outputPad
         // For kW=3, fstride=2: outFreq = (inFreq-1)*2 + 3 - 2 + 1 = 2*inFreq
 
-        var output = [Float](repeating: 0, count: channels * outFreq)
-
-        // Depthwise transpose convolution per channel
-        // For each input position, scatter-add the weight pattern to output positions
-        for c in 0..<channels {
-            // For kH=1, just work with kW dimension
-            for fi in 0..<inFreq {
-                for kw in 0..<kW {
-                    let outPos = fi * fstride + kw - freqPad + outputPad / 2
-                    // Actually, let me think about this more carefully.
-                    // Standard transpose conv: for each input position fi,
-                    // the output positions it contributes to are:
-                    //   outPos = fi * stride + kw - padding
-                    // where kw goes 0..<kW
-                    // Then we crop by outputPadding on the right.
-                    // Actually outputPadding ADDS to the output, it doesn't crop.
-                    //
-                    // Let me use a simple approach: compute the full transpose conv
-                    // without padding, then crop to the desired size.
-                    // Full output size = (inFreq - 1) * stride + kW
-                    // Then we crop: skip freqPad on left, keep outFreq values
-                    break  // We'll redo this below
-                }
-                break
-            }
-            break
-        }
-
-        // Redo with scatter approach
+        // Scatter into the uncropped transpose-convolution output, then crop.
         let fullOutFreq = (inFreq - 1) * fstride + kW
         var fullOutput = [Float](repeating: 0, count: channels * fullOutFreq)
 

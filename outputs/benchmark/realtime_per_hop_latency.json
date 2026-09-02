@@ -1,0 +1,152 @@
+{
+  "metric": "synchronous steady-state processHop latency",
+  "excludes": [
+    "fixed model lookahead",
+    "STFT overlap delay",
+    "queueing",
+    "audio callback scheduling"
+  ],
+  "protocol": {
+    "input_duration_seconds": 10,
+    "warmup_runs": 1,
+    "measurement_runs": 3,
+    "reported_run": "DF2/DF3 steady-state median; DPDFNet live-clock p50 median",
+    "stream_batch_size_hops": 1
+  },
+  "results": [
+    {
+      "model_backend": "DeepFilterNet 3 - Core ML",
+      "backend_family": "Core ML",
+      "steady_state_process_hop_ms": 0.26404857635498047,
+      "startup_process_hop_ms": 0.3654360771179199,
+      "process_hop_p95_ms": null,
+      "process_hop_p99_ms": null,
+      "deadline_miss_rate": null,
+      "under_10ms_budget": true,
+      "source_engine": "coreml_ane"
+    },
+    {
+      "model_backend": "DeepFilterNet 2 - MLX",
+      "backend_family": "MLX",
+      "steady_state_process_hop_ms": 2.523064613342285,
+      "startup_process_hop_ms": 3.5774707794189453,
+      "process_hop_p95_ms": null,
+      "process_hop_p99_ms": null,
+      "deadline_miss_rate": null,
+      "under_10ms_budget": true,
+      "source_engine": "mlx_gpu"
+    },
+    {
+      "model_backend": "DeepFilterNet 3 - MLX",
+      "backend_family": "MLX",
+      "steady_state_process_hop_ms": 2.562999725341797,
+      "startup_process_hop_ms": 3.4095048904418945,
+      "process_hop_p95_ms": null,
+      "process_hop_p99_ms": null,
+      "deadline_miss_rate": null,
+      "under_10ms_budget": true,
+      "source_engine": "mlx_gpu"
+    },
+    {
+      "model_backend": "DPDFNet-4 - Core ML FP32",
+      "backend_family": "Core ML",
+      "steady_state_process_hop_ms": 3.6864876747131348,
+      "startup_process_hop_ms": 4.1710615158081055,
+      "process_hop_p95_ms": 4.1710615158081055,
+      "process_hop_p99_ms": 13.47828149795527,
+      "deadline_miss_rate": 0.06133333333333333,
+      "under_10ms_budget": true,
+      "source_engine": "dpdfnet4_coreml_fp32"
+    },
+    {
+      "model_backend": "DPDFNet-4 - MLX + Accelerate",
+      "backend_family": "Accelerate",
+      "steady_state_process_hop_ms": 6.038010120391846,
+      "startup_process_hop_ms": 10.078209638595581,
+      "process_hop_p95_ms": 10.078209638595581,
+      "process_hop_p99_ms": 11.510792970657347,
+      "deadline_miss_rate": null,
+      "under_10ms_budget": true,
+      "source_engine": "dpdfnet4_mlx_accelerate"
+    },
+    {
+      "model_backend": "DPDFNet-8 48 kHz HR - Core ML FP32",
+      "backend_family": "Core ML",
+      "steady_state_process_hop_ms": 6.326496601104736,
+      "startup_process_hop_ms": 7.067066431045532,
+      "process_hop_p95_ms": 7.067066431045532,
+      "process_hop_p99_ms": 7.438435554504394,
+      "deadline_miss_rate": 0.005,
+      "under_10ms_budget": true,
+      "source_engine": "dpdfnet8_hr_coreml_fp32"
+    },
+    {
+      "model_backend": "DeepFilterNet 3 - CPU Accelerate",
+      "backend_family": "Accelerate",
+      "steady_state_process_hop_ms": 7.51805305480957,
+      "startup_process_hop_ms": 8.698999881744385,
+      "process_hop_p95_ms": null,
+      "process_hop_p99_ms": null,
+      "deadline_miss_rate": null,
+      "under_10ms_budget": true,
+      "source_engine": "cpu_accelerate"
+    },
+    {
+      "model_backend": "DeepFilterNet 2 - CPU Accelerate",
+      "backend_family": "Accelerate",
+      "steady_state_process_hop_ms": 7.699012756347656,
+      "startup_process_hop_ms": 8.055508136749268,
+      "process_hop_p95_ms": null,
+      "process_hop_p99_ms": null,
+      "deadline_miss_rate": null,
+      "under_10ms_budget": true,
+      "source_engine": "cpu_accelerate"
+    },
+    {
+      "model_backend": "DPDFNet-8 48 kHz HR - MLX",
+      "backend_family": "MLX",
+      "steady_state_process_hop_ms": 8.145034313201904,
+      "startup_process_hop_ms": 11.436372995376585,
+      "process_hop_p95_ms": 11.436372995376585,
+      "process_hop_p99_ms": 17.69506216049194,
+      "deadline_miss_rate": null,
+      "under_10ms_budget": true,
+      "source_engine": "dpdfnet8_hr_mlx"
+    },
+    {
+      "model_backend": "DPDFNet-4 - MLX",
+      "backend_family": "MLX",
+      "steady_state_process_hop_ms": 8.798003196716309,
+      "startup_process_hop_ms": 13.42584490776062,
+      "process_hop_p95_ms": 13.42584490776062,
+      "process_hop_p99_ms": 16.045424938201894,
+      "deadline_miss_rate": null,
+      "under_10ms_budget": true,
+      "source_engine": "dpdfnet4_mlx"
+    },
+    {
+      "model_backend": "DPDFNet-8 48 kHz HR - MLX + Accelerate",
+      "backend_family": "Accelerate",
+      "steady_state_process_hop_ms": 8.998990058898926,
+      "startup_process_hop_ms": 9.401065111160278,
+      "process_hop_p95_ms": 9.401065111160278,
+      "process_hop_p99_ms": 10.084933042526243,
+      "deadline_miss_rate": null,
+      "under_10ms_budget": true,
+      "source_engine": "dpdfnet8_hr_mlx_accelerate"
+    }
+  ],
+  "unsupported": [
+    "DeepFilterNet 1 streaming",
+    "Core ML for DeepFilterNet 2"
+  ],
+  "sources": [
+    "outputs/benchmark/benchmark_2026-09-01_19-35-55.json",
+    "outputs/benchmark/benchmark_2026-09-01_19-36-45.json",
+    "outputs/benchmark/coreml_streaming_benchmark.json",
+    "outputs/benchmark/dpdfnet_60s_benchmark.json",
+    "outputs/benchmark/dpdfnet8_hr_60s_benchmark.json",
+    "outputs/benchmark/dpdfnet_coreml_final_60s_benchmark.json",
+    "outputs/benchmark/dpdfnet8_hr_coreml_final_60s_benchmark.json"
+  ]
+}
